@@ -29,6 +29,7 @@
     "https://act.hoyolab.com/*",
     "https://v3.yuanshen.site/*",
     "https://yuanshen.site/*",
+    "https://mapgenie.io/*",
     "https://genshin-impact-map.appsample.com/*",
     "https://paimon.moe/*",
     "http://127.0.0.1:8765/*",
@@ -73,6 +74,7 @@
       "matches": [
         "https://act.hoyolab.com/*",
         "https://v3.yuanshen.site/*",
+        "https://mapgenie.io/genshin-impact/maps/teyvat*",
         "https://genshin-impact-map.appsample.com/*"
       ],
       "js": [
@@ -85,6 +87,7 @@
       "matches": [
         "https://act.hoyolab.com/*",
         "https://v3.yuanshen.site/*",
+        "https://mapgenie.io/genshin-impact/maps/teyvat*",
         "https://genshin-impact-map.appsample.com/*"
       ],
       "js": [
@@ -118,6 +121,7 @@
       "matches": [
         "https://act.hoyolab.com/*",
         "https://v3.yuanshen.site/*",
+        "https://mapgenie.io/genshin-impact/maps/teyvat*",
         "https://genshin-impact-map.appsample.com/*"
       ]
     }

@@ -924,6 +924,11 @@ const routeHarness = new Function(
   assert.strictEqual(Reg.detectProviderFromUrl('https://v3.yuanshen.site/#/'), 'kongying');
   assert.strictEqual(Reg.detectProviderFromUrl('https://genshin-impact-map.appsample.com/enkanomiya/'), 'appsample');
   assert.strictEqual(Reg.detectProviderFromUrl('https://example.com/'), null);
+  assert.strictEqual(Reg.detectProviderFromUrl('https://mapgenie.io/genshin-impact/maps/teyvat?x=1#test'), 'mapgenie');
+  for (const bad of ['https://mapgenie.io/other/maps/teyvat', 'https://mapgenie.io/genshin-impact/maps/teyvat-fake',
+                     'https://mapgenie.io.example.com/genshin-impact/maps/teyvat', 'http://mapgenie.io/genshin-impact/maps/teyvat']) {
+    assert.strictEqual(Reg.detectProviderFromUrl(bad), null);
+  }
   assert(Reg.getPrivacyMaskCss('appsample').includes('opacity: 0'));
   assert(Reg.getPrivacyMaskCss('kongying').includes('opacity: 0'));
 

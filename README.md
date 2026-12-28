@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/media/logo.png" alt="Genshin-Helper Icon" width="92" height="92" />
   <h1>Genshin-Helper</h1>
-  <p><strong>100% Passive Computer Vision Map Sync, 60 fps Live Radar &amp; 360° Navigation Overlay for HoYoLAB, AppSample &amp; Kongying Tavern</strong></p>
+  <p><strong>100% Passive Computer Vision Map Sync, 60 fps Live Radar &amp; 360° Navigation Overlay for HoYoLAB, AppSample, Kongying Tavern &amp; MapGenie (beta)</strong></p>
   <p>
     <strong>English</strong> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a> | <a href="README.zh-Hans.md">简体中文</a>
   </p>
@@ -58,13 +58,24 @@
 
 ## Supported Interactive Maps
 
-**Genshin-Helper** works natively across **all three major community interactive maps** — and includes a built-in **6-Direction Cross-Map Progress Importer** (`HoYoLAB ↔ AppSample ↔ Kongying`) with **1-click Undo Rollback** inside **Extension Popup → Tab 2 (Tools)**:
+**Genshin-Helper** supports four interactive maps — and includes a built-in **6-Direction Cross-Map Progress Importer** (`HoYoLAB ↔ AppSample ↔ Kongying`) with **1-click Undo Rollback** inside **Extension Popup → Tab 2 (Tools)**:
 
 | Interactive Map | Live 60 Hz Sync & Radar | Built-in Farming Routes | Mark & Guide Tips (`Alt+F` / `Alt+H` / `Alt+N`) | 6-Way Progress Sync |
 | --- | :---: | :---: | :---: | :---: |
 | [**HoYoLAB Interactive Map**](https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2) | ✅ Full | ✅ Full | ✅ Official + Community | ✅ Source & Target |
 | [**AppSample Genshin Map**](https://genshin-impact-map.appsample.com/#/) | ✅ Full | ✅ Native Routes | ✅ Auto-synced + Comments | ✅ Source & Target |
 | [**Kongying Tavern v3**](https://v3.yuanshen.site/#/) *(yuanshen.site)* | ✅ Full | ➖ Via Web Map | ✅ Auto-synced + Images | ✅ Source & Target |
+| [**MapGenie Teyvat**](https://mapgenie.io/genshin-impact/maps/teyvat) (experimental) | Player position and heading | — | — | — |
+
+### MapGenie setup
+
+Use this fork’s unpacked `extension/` with the desktop helper. The upstream installer ships its own extension. In Chrome or Edge, enable Developer mode on the Extensions page, disable any other copy of Genshin Helper and choose **Load unpacked**. Select the folder containing `manifest.json`.
+
+1. Select **MapGenie** in the extension and click **Open Map**. Leave the map north up. Complete any site challenge first.
+2. Teleport to a surface waypoint in Teyvat. Press **M** in game to get a fix. In the browser, click **Calibrate**, zoom in and click the same waypoint on the map.
+3. Teleport to a distant waypoint on the same landmass. Wait for the new position to sync, then click that waypoint on MapGenie. The map follows you automatically. Drag to explore and use the recenter button to resume.
+
+The extension saves the alignment in MapGenie’s local browser storage. Use **Recalibrate** if the map shifts or the marker drifts in another region. The fit assumes a uniform scale and cannot correct separately offset islands. Submaps, floor changes, pin data, marking and progress import are unsupported. If the calibration button is missing after the map loads, reload the tab and check extension site access. The adapter needs a Mapbox-compatible map exposed by the page.
 
 > **Tip (Overwolf Travel Guide import):** In the Importer's **Appsample** panel, drop the `.ldb` and `.log` files from `%LOCALAPPDATA%\Overwolf\CefBrowserCache\Default\Local Storage\leveldb` (built-in step-by-step guide included in the UI) — or a `{ collected: { "<id>": <timestamp> } }` `.json` backup — while any **AppSample** tab is open (guest mode works, no login needed). The extension parses only Travel Guide's `genshin-collected` key locally in your browser, resolves coordinates via AppSample, and syncs to **HoYoLAB** or **Kongying** (and to AppSample via `HoYoLAB → AppSample`).
 

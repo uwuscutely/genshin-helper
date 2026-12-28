@@ -33,6 +33,7 @@ const PROVIDER_RUNTIME_PATH = process.env.GH_PROVIDER_RUNTIME_PATH
   ? resolve(process.env.GH_PROVIDER_RUNTIME_PATH)
   : join(ROOT, 'extension', 'provider_runtime.js');
 
+const MAPGENIE_URL = 'https://mapgenie.io/genshin-impact/maps/teyvat';
 const APPSAMPLE_URL = 'https://genshin-impact-map.appsample.com/';
 const KONGYING_URL = 'https://v3.yuanshen.site/';
 const HOYOLAB_URL = 'https://act.hoyolab.com/ys/app/interactive-map/index.html';
@@ -474,6 +475,38 @@ function buildMockBridgeAndMapScript() {
   `;
 }
 
+function buildMapGenieHtml() {
+  return `<!doctype html><body style="margin:0">
+    <div id="gl" style="position:relative"><canvas width="800" height="600"></canvas></div>
+    <script>
+      ${buildMockBridgeAndMapScript()}
+      const canvas = document.querySelector('canvas');
+      const listeners = new Map();
+      let center = [24, 36];
+      window.map = {
+        getContainer: () => canvas.parentElement,
+        getCanvas: () => canvas,
+        getCenter: () => ({ lng: center[0], lat: center[1] }),
+        getZoom: () => 12,
+        getMinZoom: () => 0,
+        getMaxZoom: () => 18,
+        project: ([lng, lat]) => ({ x: (lng - center[0]) * 1000 + 400, y: (center[1] - lat) * 1000 + 300 }),
+        unproject: ([x, y]) => ({ lng: center[0] + (x - 400) / 1000, lat: center[1] - (y - 300) / 1000 }),
+        jumpTo(opts) {
+          center = opts.center;
+          for (const cb of listeners.get('move') || []) cb();
+        },
+        on(name, fn) {
+          if (!listeners.has(name)) listeners.set(name, new Set());
+          listeners.get(name).add(fn);
+        },
+        off: (name, fn) => listeners.get(name)?.delete(fn)
+      };
+    </script>
+    <script src="/__gh/coord_transform.js"></script>
+    <script src="/__gh/provider_runtime.js"></script>`;
+}
+
 function buildAppSampleHtml(fixture) {
   return `<!DOCTYPE html>
 <html lang="en">
@@ -906,6 +939,7 @@ async function main() {
   const providerRuntimeSrc = readFileSync(PROVIDER_RUNTIME_PATH, 'utf8');
 
   const routeMap = new Map([
+    [MAPGENIE_URL, { contentType: 'text/html; charset=utf-8', body: buildMapGenieHtml() }],
     [APPSAMPLE_URL, { contentType: 'text/html; charset=utf-8', body: buildAppSampleHtml(appsampleFixture) }],
     [KONGYING_URL, { contentType: 'text/html; charset=utf-8', body: buildKongyingHtml(kongyingFixture) }],
     [HOYOLAB_URL, { contentType: 'text/html; charset=utf-8', body: buildHoyolabHtml() }],
@@ -1073,6 +1107,48 @@ async function main() {
     // =========================================================================
     // 1. AppSample Offline Fixture Suite (a, b, c, e, f, g)
     // =========================================================================
+    await navigateAndLoad(MAPGENIE_URL, { waitBridge: true });
+    const genie = await page.eval(`(async () => {
+      const b = window.__GH_BRIDGE__;
+      b.getContext();
+      const send = (lng, lat, map_id = 2) => b.handleServerEvent({ type: 'LIVE_POSITION', map_id, lat, lng, heading: 45 });
+      const click = x => document.querySelector('canvas').dispatchEvent(new MouseEvent('click',
+        { clientX: x, clientY: 300, bubbles: true, cancelable: true }));
+      document.querySelector('#gh-mapgenie-calibration button').click();
+      click(400);
+      send(100, 200);
+      click(400);
+      send(110, 200);
+      click(600);
+      const rejected = !b.getTransform();
+      send(1100, 200);
+      click(600);
+      const tf = b.getTransform();
+      if (!tf) return { ok: false, reason: 'no alignment' };
+      const back = GHCoordTransform.leafletToCanonical(tf, ...GHCoordTransform.canonicalToLeaflet(tf, 800, 600));
+      send(600, 800);
+      const deadline = performance.now() + 4000;
+      while (Math.abs(window.map.getCenter().lng - 24.1) >= 0.00001 && performance.now() < deadline) {
+        await new Promise(requestAnimationFrame);
+      }
+      const center = window.map.getCenter();
+      const marker = document.getElementById('gh-player-marker-dom');
+      const visible = !!marker && marker.querySelector('.gh-player-marker-wrap')?.style.getPropertyValue('--gh-dir') === '45.0';
+      send(0, 0, 7);
+      const noPinWrites = !window.__ghRequests.some(r => ['/nearby_pins', '/lan_pins'].includes(r.path));
+      const cleared = !document.getElementById('gh-player-marker-dom');
+      send(600, 800);
+      const restored = !!document.getElementById('gh-player-marker-dom');
+      window.__gh_provider_teardown();
+      return { ok: b.providerId === 'mapgenie' && noPinWrites && rejected && visible && cleared && restored &&
+        Math.abs(back.lat - 800) < 1e-6 && Math.abs(back.lng - 600) < 1e-6 &&
+        Math.abs(center.lng - 24.1) < 0.00001 && Math.abs(center.lat - 35.90287) < 0.0001 &&
+        !document.getElementById('gh-mapgenie-calibration'), center, visible, rejected, cleared, restored };
+    })()`);
+    record('mapgenie_calibration_follow_heading_submap', genie.ok, JSON.stringify(genie));
+    await navigateAndLoad(MAPGENIE_URL, { waitBridge: true });
+    record('mapgenie_persistence', await page.eval("window.__GH_BRIDGE__.getTransform()?.source === 'manual'"), 'reload');
+
     await navigateAndLoad(APPSAMPLE_URL, { waitBridge: true });
 
     // (a) Provider registration & SDK contract

@@ -1391,6 +1391,160 @@
     }
   };
 
+  // MapGenie uses Mapbox-style [longitude, latitude]. Keep the shared runtime's
+  // [north, east] convention, in projected degrees so scale is constant in Y.
+  function mapGenieMap(raw) {
+    const north = lat => Math.asinh(Math.tan(lat * Math.PI / 180)) * 180 / Math.PI;
+    const fromGL = p => ({ lat: north(p.lat), lng: p.lng });
+    const toGL = ll => [ll.lng ?? ll[1], Math.atan(Math.sinh((ll.lat ?? ll[0]) * Math.PI / 180)) * 180 / Math.PI];
+    const container = raw.getContainer();
+    const listen = (method, names, fn) => {
+      for (const name of names.split(' ')) raw[method](name, fn);
+    };
+    return {
+      _container: container,
+      getContainer: () => container,
+      getCenter: () => fromGL(raw.getCenter()),
+      getZoom: () => raw.getZoom(),
+      getMinZoom: () => raw.getMinZoom(),
+      getMaxZoom: () => raw.getMaxZoom(),
+      getSize: () => ({ x: container.clientWidth, y: container.clientHeight }),
+      getBounds: () => ({ contains: ll => raw.getBounds().contains(toGL(ll)) }),
+      latLngToLayerPoint: ll => raw.project(toGL(ll)),
+      containerPointToLayerPoint: pt => pt,
+      containerPointToLatLng: pt => fromGL(raw.unproject([pt.x ?? pt[0], pt.y ?? pt[1]])),
+      mouseEventToLatLng(ev) {
+        const rect = container.getBoundingClientRect();
+        return fromGL(raw.unproject([ev.clientX - rect.left, ev.clientY - rect.top]));
+      },
+      setView: (ll, zoom) => raw.jumpTo({ center: toGL(ll), zoom }),
+      panTo: ll => raw.jumpTo({ center: toGL(ll) }),
+      fitBounds: (bounds, opts) => raw.fitBounds(bounds.map(toGL), { padding: 48, maxZoom: opts?.maxZoom }),
+      on: (names, fn) => listen('on', names, fn),
+      off: (names, fn) => listen('off', names, fn)
+    };
+  }
+
+  function mapGenieInstance() {
+    for (const raw of [window.map, window.mapManager?.map]) {
+      if (raw && ['getContainer', 'getCenter', 'getZoom', 'getCanvas', 'project', 'unproject', 'jumpTo', 'on', 'off']
+        .every(k => typeof raw[k] === 'function') && raw.getContainer()?.isConnected) return raw;
+    }
+    return null;
+  }
+
+  // Fit a north-up similarity with no rotation. Reject reversed axes, very short
+  // baselines and mismatched landmarks instead of silently mirroring the map.
+  function mapGenieFit(a, b) {
+    const dx = b.game.lng - a.game.lng, dy = a.game.lat - b.game.lat;
+    const east = b.point.lng - a.point.lng, north = b.point.lat - a.point.lat;
+    const span = Math.hypot(dx, dy);
+    if (span < 500) return null;
+    const scale = (east * dx + north * dy) / (span * span);
+    if (!(scale > 0) || Math.hypot(east - scale * dx, north - scale * dy) > scale * span * 0.04) return null;
+    return {
+      ax: scale, bx: (a.point.lng + b.point.lng - scale * (a.game.lng + b.game.lng)) / 2,
+      cy: -scale, dy: (a.point.lat + b.point.lat + scale * (a.game.lat + b.game.lat)) / 2
+    };
+  }
+
+  function bindMapGenieCalibration(ctx) {
+    const key = 'gh_mapgenie_teyvat_mercator_v1';
+    const apply = base => base && base.ax > 0 && base.ax < 1 && base.cy === -base.ax &&
+      Math.abs(base.bx) <= 360 && Math.abs(base.dy) <= 360 &&
+      CT.setTransform('mapgenie', 2, { provider: 'mapgenie', map_id: 2, source: 'manual', base, zones: [] });
+    try { apply(JSON.parse(localStorage.getItem(key))); } catch {}
+    const bar = document.createElement('div');
+    bar.id = 'gh-mapgenie-calibration';
+    bar.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483646;display:flex;align-items:center;gap:8px;background:#162237;color:white;border:1px solid #cdb683;border-radius:8px;padding:6px 10px;font:14px/1.4 system-ui;max-width:90vw';
+    const msg = document.createElement('span');
+    msg.setAttribute('role', 'status');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.style.cssText = 'background:#f5dfaf;color:#162237;border:0;border-radius:5px;padding:6px 10px;cursor:pointer;white-space:nowrap;font:inherit';
+    bar.append(msg, button);
+    document.body.append(bar);
+    let first = null, resumeFollow = false;
+    const idle = () => {
+      first = null;
+      ctx.picking = false;
+      msg.textContent = 'MapGenie';
+      button.textContent = CT.getTransform('mapgenie', 2) ? tr('page.mapgenie.redo', null, 'Recalibrate') : tr('page.mapgenie.start', null, 'Calibrate');
+    };
+    idle();
+    const unsubscribe = window.GHI18n?.onChange?.(() => { if (!ctx.picking) idle(); });
+    button.onclick = () => {
+      if (ctx.picking) {
+        idle();
+        autoPanPinned = resumeFollow;
+        ensureRecenterBtn();
+        return;
+      }
+      ctx.picking = true;
+      resumeFollow = autoPanPinned;
+      autoPanPinned = false;
+      smoothAnim.wantPan = false;
+      pendingVisiblePanLl = null;
+      ensureRecenterBtn();
+      msg.textContent = tr('page.mapgenie.first', null, '1/2 · Stand at a waypoint and click it here.');
+      button.textContent = tr('page.mapgenie.cancel', null, 'Cancel');
+    };
+    const container = ctx.map.getContainer();
+    function pick(ev) {
+      if (!ctx.picking || ev.button !== 0 || !ctx.raw.getCanvas().contains(ev.target)) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (ctx.lastFix?.map_id !== 2 || !engineActive || Date.now() - ctx.lastFix.time > 15000) {
+        msg.textContent = tr('page.mapgenie.wait', null, 'Sync your Teyvat position in game, then click again.');
+        return;
+      }
+      const anchor = { game: ctx.lastFix, point: ctx.map.mouseEventToLatLng(ev) };
+      if (!first) {
+        first = anchor;
+        msg.textContent = tr('page.mapgenie.next', null, '2/2 · Teleport far away, wait for sync and click the new waypoint.');
+        return;
+      }
+      const base = mapGenieFit(first, anchor);
+      if (!apply(base)) {
+        msg.textContent = tr('page.mapgenie.retry', null, 'Check the second waypoint or choose one farther away.');
+        return;
+      }
+      idle();
+      try { localStorage.setItem(key, JSON.stringify(base)); }
+      catch { msg.textContent = tr('page.mapgenie.temporary', null, 'Aligned for this tab only'); }
+      handlePositionEvent(ctx.lastFix, { isManualSync: true, keepZoom: true });
+    }
+    container.addEventListener('click', pick, true);
+    return () => {
+      container.removeEventListener('click', pick, true);
+      unsubscribe?.();
+      bar.remove();
+    };
+  }
+
+  const MapGenieAdapter = {
+    id: 'mapgenie',
+    name: 'MapGenie Teyvat',
+    capabilities: { positionOnly: true, markInGuest: false, compactUi: false, pinGuideInline: false },
+    matchesLocation: loc => loc.origin === 'https://mapgenie.io' &&
+      ['/genshin-impact/maps/teyvat', '/genshin-impact/maps/teyvat/'].includes(loc.pathname),
+    findContext() {
+      if (!this.matchesLocation(location)) return null;
+      const raw = mapGenieInstance();
+      return raw ? { raw, map: mapGenieMap(raw), providerId: this.id } : null;
+    },
+    isAlive: ctx => ctx.raw === mapGenieInstance() && MapGenieAdapter.matchesLocation(location),
+    subscribe: bindMapGenieCalibration,
+    getCurrentMapId: () => 2,
+    switchMap: () => false,
+    ratioToZoom: ctx => ctx.map.getZoom(),
+    collectCalibrationAnchors: () => [],
+    collectVisiblePins: () => [],
+    getFilterSignature: () => '',
+    markPin: async () => ({ ok: false, error: 'unsupported' })
+  };
+
+  registerProviderAdapter(MapGenieAdapter);
   registerProviderAdapter(KongyingV3Adapter);
   registerProviderAdapter(AppSampleAdapter);
 
@@ -2801,7 +2955,7 @@
     }
 
     const posSpan = Math.max(Math.abs(smoothAnim.tgtLat || 0), Math.abs(smoothAnim.tgtLng || 0), 1);
-    const posEps = posSpan > 10 ? 0.08 : 1e-6;
+    const posEps = activeAdapter.id !== 'mapgenie' && posSpan > 10 ? 0.08 : 1e-6;
     const posErr = (smoothAnim.curLat !== null && smoothAnim.tgtLat !== null)
       ? Math.hypot(smoothAnim.tgtLat - smoothAnim.curLat, smoothAnim.tgtLng - smoothAnim.curLng)
       : 0;
@@ -2907,7 +3061,7 @@
     };
 
     const drawLl = [smoothAnim.curLat, smoothAnim.curLng];
-    if (window.L && typeof window.L.marker === 'function' && typeof window.L.divIcon === 'function') {
+    if (activeAdapter.id !== 'mapgenie' && window.L && typeof window.L.marker === 'function' && typeof window.L.divIcon === 'function') {
       if (!playerMarker) {
         playerMarker = window.L.marker(drawLl, {
           icon: window.L.divIcon({
@@ -3206,7 +3360,7 @@
     const prevSpec = lastTargetReticleSpec;
     lastTargetReticleSpec = { ll: latLng, boxSize, offsetX, offsetY };
 
-    if (window.L && typeof window.L.marker === 'function' && typeof window.L.divIcon === 'function') {
+    if (activeAdapter.id !== 'mapgenie' && window.L && typeof window.L.marker === 'function' && typeof window.L.divIcon === 'function') {
       if (targetReticleDomEl) {
         if (targetReticleBoundMap && targetReticleMoveHandler && typeof targetReticleBoundMap.off === 'function') {
           try { targetReticleBoundMap.off('move zoom viewreset zoomend', targetReticleMoveHandler); } catch (e) {}
@@ -3591,6 +3745,8 @@
   }
 
   function pushNearbyPins(ctx, opts = {}) {
+    // A position-only tab must never replace another provider's pin feed with an empty list.
+    if (activeAdapter.capabilities?.positionOnly) return false;
     if (!ctx || !activeAdapter.isAlive(ctx)) return false;
     const mapId = activeAdapter.getCurrentMapId(ctx);
     const tf = CT.getTransform(activeAdapter.id, mapId);
@@ -6174,6 +6330,18 @@
       return;
     }
     clearPendingPositionEvent();
+    if (activeAdapter.id === 'mapgenie') {
+      ctx.lastFix = data.detected === false ? null : {
+        lat, lng, map_id: targetMapId, heading: data.heading, camera_heading: data.camera_heading, time: Date.now()
+      };
+      if (!ctx.lastFix) return;
+      if (targetMapId !== 2) {
+        if (playerDomEl || playerMarker || smoothAnim.ctx) cleanupMapOverlays();
+        pendingVisiblePanLl = null;
+        return;
+      }
+      if (ctx.picking) return;
+    }
 
     syncRouteOverlayForMapChange(ctx);
     const curMapId = activeAdapter.getCurrentMapId(ctx);
@@ -6736,6 +6904,7 @@
     const mapId = activeAdapter.getCurrentMapId(ctx);
     const center = ctx.map.getCenter();
     const tf = CT.getTransform(activeAdapter.id, mapId);
+    if (!tf && activeAdapter.capabilities?.positionOnly) return;
     const canonC = tf ? CT.leafletToCanonical(tf, center.lat, center.lng) : null;
     extRequest('/report_state', {
       method: 'POST',
@@ -6747,7 +6916,7 @@
         map_id: mapId,
         center: canonC ? [canonC.lat, canonC.lng] : [center.lat, center.lng],
         zoom: ctx.map.getZoom(),
-        calibrated: Boolean(tf && tf.source === 'auto_calibrated'),
+        calibrated: Boolean(tf && (tf.source === 'auto_calibrated' || tf.source === 'manual')),
         scriptVersion: SCRIPT_VERSION,
         scriptBuild: SCRIPT_BUILD,
         runtimeMode: 'extension'

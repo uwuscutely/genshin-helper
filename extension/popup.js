@@ -591,7 +591,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const providerNames = {
       hoyolab: 'HoYoLAB',
       kongying: 'Kongying',
-      appsample: 'AppSample'
+      appsample: 'AppSample',
+      mapgenie: 'MapGenie'
     };
     const name = providerNames[provId] || 'HoYoLAB';
     setBtnLabel(btnOpenMap, t('popup.action.open_map'));
@@ -1236,7 +1237,7 @@ document.addEventListener('DOMContentLoaded', () => {
       toggleCompactUi.checked = Boolean(storedPrefs.gh_compact_ui);
     }
     if (selectMapProvider && typeof storedPrefs.gh_preferred_provider === 'string') {
-      const allowed = ['hoyolab', 'kongying', 'appsample'];
+      const allowed = ['hoyolab', 'kongying', 'appsample', 'mapgenie'];
       if (allowed.includes(storedPrefs.gh_preferred_provider)) {
         selectMapProvider.value = storedPrefs.gh_preferred_provider;
       }

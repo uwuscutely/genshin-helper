@@ -964,6 +964,7 @@
     window.location.pathname.includes('/interactive-map/')) ||
     hostLower === 'v3.yuanshen.site' ||
     hostLower === 'yuanshen.site' ||
+    (hostLower === 'mapgenie.io' && ['/genshin-impact/maps/teyvat', '/genshin-impact/maps/teyvat/'].includes(window.location.pathname)) ||
     hostLower === 'genshin-impact-map.appsample.com';
 
   async function fetchJsonSafe(url) {

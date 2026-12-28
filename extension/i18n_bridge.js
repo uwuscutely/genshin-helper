@@ -18,6 +18,8 @@
     const path = String(loc.pathname || '');
     if (host === 'hoyolab.com' || host.endsWith('.hoyolab.com')) return path.includes('/interactive-map/');
     if (host === 'v3.yuanshen.site' || host === 'yuanshen.site') return true;
+    if (host === 'mapgenie.io') return loc.origin === 'https://mapgenie.io' &&
+      ['/genshin-impact/maps/teyvat', '/genshin-impact/maps/teyvat/'].includes(path);
     if (host === 'genshin-impact-map.appsample.com') return true;
     return false;
   }

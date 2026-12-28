@@ -53,6 +53,22 @@
         '}'
       ].join('\n')
     },
+    mapgenie: {
+      id: 'mapgenie',
+      name: 'MapGenie Teyvat',
+      shortName: 'MapGenie',
+      openSource: false,
+      defaultUrl: 'https://mapgenie.io/genshin-impact/maps/teyvat',
+      tabQueryUrl: 'https://mapgenie.io/genshin-impact/maps/teyvat*',
+      matchesUrl(url) {
+        try {
+          const u = new URL(url);
+          return u.origin === 'https://mapgenie.io' &&
+            ['/genshin-impact/maps/teyvat', '/genshin-impact/maps/teyvat/'].includes(u.pathname);
+        } catch { return false; }
+      },
+      privacyMaskCss: 'header, nav, [class*="avatar"], [class*="account"], [class*="profile"] { opacity: 0 !important; pointer-events: none !important; }'
+    },
     appsample: {
       id: 'appsample',
       name: 'AppSample Map',
@@ -77,7 +93,7 @@
     }
   };
 
-  const PROVIDER_ORDER = ['hoyolab', 'kongying', 'appsample'];
+  const PROVIDER_ORDER = ['hoyolab', 'kongying', 'appsample', 'mapgenie'];
   const ALL_TAB_QUERY_URLS = PROVIDER_ORDER.map((id) => PROVIDERS[id].tabQueryUrl);
 
   function detectProviderFromUrl(url) {

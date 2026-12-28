@@ -97,6 +97,7 @@ export async function run(w, t) {
     // Map provider dropdown + Open Map button.
     for (const [prov, url] of [
       ['kongying', 'https://v3.yuanshen.site/'],
+      ['mapgenie', 'https://mapgenie.io/genshin-impact/maps/teyvat'],
       ['appsample', 'https://genshin-impact-map.appsample.com/'],
       ['hoyolab', 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2'],
     ]) {

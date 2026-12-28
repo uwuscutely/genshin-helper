@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         ### 📖 Xem Trang Bách Khoa trước khi báo lỗi
-        [Trang Bách Khoa](https://tuanminh26596.github.io/Genshin-helper/?lang=vi) · [Cài đặt & Quyền](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-install) · [HUD & Live Radar (`Alt+F3` / ``Alt+` ``)](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-hud-radar) · [Cách lấy gói `Alt+F12` `.zip`](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-bug-report) · [Discord `#report-a-bug` (riêng tư)](https://discord.gg/FSG2untYs5)
+        [Trang Bách Khoa](https://uwuscutely.github.io/genshin-helper/?lang=vi) · [Cài đặt & Quyền](https://uwuscutely.github.io/genshin-helper/?lang=vi#sec-install) · [HUD & Live Radar (`Alt+F3` / ``Alt+` ``)](https://uwuscutely.github.io/genshin-helper/?lang=vi#sec-hud-radar) · [Cách lấy gói `Alt+F12` `.zip`](https://uwuscutely.github.io/genshin-helper/?lang=vi#sec-bug-report) · [Discord `#report-a-bug` (riêng tư)](https://discord.gg/FSG2untYs5)
 
         > **Kiểm tra nhanh:** Để game ở chế độ **Không viền (Borderless)** hoặc **Cửa sổ (Windowed)** (không dùng Toàn màn hình độc quyền; hỗ trợ Windows HDR 10-bit). Khi vừa lệch vị trí hoặc sai tầng ngầm, **đứng yên trong game** và nhấn **`Alt+F12`** ngay trước khi Alt+Tab ra ngoài.
 
@@ -102,7 +102,7 @@ body:
       label: "Xác nhận bắt buộc"
       description: "Vui lòng xác nhận đủ 2 mục trước khi gửi."
       options:
-        - label: "Tôi đã xem [Trang Bách Khoa & Hướng dẫn báo lỗi](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-lan-diag) và tìm trong [danh sách issue hiện có](https://github.com/tuanminh26596/Genshin-helper/issues?q=is%3Aissue)."
+        - label: "Tôi đã xem [Trang Bách Khoa & Hướng dẫn báo lỗi](https://uwuscutely.github.io/genshin-helper/?lang=vi#sec-lan-diag) và tìm trong [danh sách issue hiện có](https://github.com/uwuscutely/genshin-helper/issues?q=is%3Aissue)."
           required: true
         - label: "Kiểm tra riêng tư: Tôi KHÔNG đính kèm cookie HoYoLAB (`ltoken_v2`, `cookie_token`), token tài khoản hay ảnh lộ UID chưa che."
           required: true

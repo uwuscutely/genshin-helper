@@ -2426,7 +2426,7 @@ mod tests {
             "name": "Genshin-Helper v5.8.0",
             "body": "- Seamless VS Code-style auto-download\n- Instant Restart to Update",
             "published_at": "2026-11-26T00:00:00Z",
-            "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.8.0",
+            "html_url": "https://github.com/uwuscutely/genshin-helper/releases/tag/v5.8.0",
             "assets": [
                 {
                     "name": setup_name,
@@ -2489,7 +2489,7 @@ mod tests {
                         None
                     }
                 });
-                if path == "/repos/tuanminh26596/Genshin-helper/releases/latest" {
+                if path == "/repos/uwuscutely/genshin-helper/releases/latest" {
                     release_hits_bg.fetch_add(1, Ordering::Release);
                     if if_none_match.as_deref() == Some(etag_val) {
                         not_modified_hits_bg.fetch_add(1, Ordering::Release);
@@ -2859,7 +2859,7 @@ mod tests {
                     current_version: "5.7.0".to_owned(),
                     latest_version: "v5.8.0".to_owned(),
                     has_update: true,
-                    release_url: "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.8.0"
+                    release_url: "https://github.com/uwuscutely/genshin-helper/releases/tag/v5.8.0"
                         .to_owned(),
                     release_name: "v5.8.0".to_owned(),
                     release_notes: String::new(),
@@ -2976,7 +2976,7 @@ mod tests {
                 current_version: "5.7.0".to_owned(),
                 latest_version: "5.8.0".to_owned(),
                 has_update: true,
-                release_url: "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.8.0"
+                release_url: "https://github.com/uwuscutely/genshin-helper/releases/tag/v5.8.0"
                     .to_owned(),
                 release_name: "v5.8.0".to_owned(),
                 release_notes: String::new(),

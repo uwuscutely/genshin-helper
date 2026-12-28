@@ -96,7 +96,7 @@ const HEADER_SEC_FETCH_DEST: HeaderName = HeaderName::from_static("sec-fetch-des
 const HEADER_ACRM: HeaderName = HeaderName::from_static("access-control-request-method");
 const HEADER_FIREFOX_TOKEN: HeaderName = HeaderName::from_static("x-gh-firefox-token");
 const HEADER_CALLER_TIER: HeaderName = HeaderName::from_static("x-gh-caller-tier");
-const DOCS_ALLOWED_ORIGIN: &str = "https://tuanminh26596.github.io";
+const DOCS_ALLOWED_ORIGIN: &str = "https://uwuscutely.github.io";
 const FORBIDDEN_JSON_BODY: &str = r#"{"ok":false,"error":"Forbidden"}"#;
 const DIAG_TOKEN_TTL_SECS: u64 = 15 * 60;
 const DIAG_TOKEN_MAX_ENTRIES: usize = 16;
@@ -10061,7 +10061,7 @@ mod tests {
             "null",
             "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "moz-extension://not-a-uuid",
-            "https://tuanminh26596.github.io.evil.com",
+            "https://uwuscutely.github.io.evil.com",
         ] {
             let opt = cli
                 .request(reqwest::Method::OPTIONS, format!("{base}/status"))

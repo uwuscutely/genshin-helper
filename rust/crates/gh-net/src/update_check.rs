@@ -34,7 +34,7 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 /// Canonical GitHub repository slug (`owner/repo`) for official Genshin-Helper releases.
-pub const DEFAULT_GITHUB_REPO: &str = "tuanminh26596/Genshin-helper";
+pub const DEFAULT_GITHUB_REPO: &str = "uwuscutely/genshin-helper";
 
 /// Default GitHub REST API base URL.
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
@@ -1478,7 +1478,7 @@ mod tests {
     #[test]
     fn url_allowlist_enforces_https_and_github_hosts() {
         assert!(is_allowed_asset_url(
-            "https://github.com/tuanminh26596/Genshin-helper/releases/download/v5.7.0/GenshinHelper-Setup-v5.7.0.exe",
+            "https://github.com/uwuscutely/genshin-helper/releases/download/v5.7.0/GenshinHelper-Setup-v5.7.0.exe",
             false
         ));
         assert!(is_allowed_asset_url(
@@ -1491,7 +1491,7 @@ mod tests {
         ));
 
         assert!(!is_allowed_asset_url(
-            "http://github.com/tuanminh26596/Genshin-helper/releases/download/v5.7.0/asset.exe",
+            "http://github.com/uwuscutely/genshin-helper/releases/download/v5.7.0/asset.exe",
             false
         ));
         assert!(!is_allowed_asset_url(
@@ -1526,7 +1526,7 @@ mod tests {
             let sums_dl = format!("{base}/download/SHA256SUMS.txt");
             let release_json = serde_json::json!({
                 "tag_name": "v5.7.0",
-                "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.7.0",
+                "html_url": "https://github.com/uwuscutely/genshin-helper/releases/tag/v5.7.0",
                 "assets": [
                     {
                         "name": setup_name,
@@ -1567,7 +1567,7 @@ mod tests {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    let (ct, body) = if path == "/repos/tuanminh26596/Genshin-helper/releases/latest"
+                    let (ct, body) = if path == "/repos/uwuscutely/genshin-helper/releases/latest"
                     {
                         ("application/json", release_json.as_str())
                     } else if path == "/download/SHA256SUMS.txt" {
@@ -1606,7 +1606,7 @@ mod tests {
         assert!(res.has_update);
         assert_eq!(
             res.release_url,
-            "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.7.0"
+            "https://github.com/uwuscutely/genshin-helper/releases/tag/v5.7.0"
         );
         assert_eq!(
             res.installer_asset,
@@ -1655,7 +1655,7 @@ mod tests {
         let base_url = format!("http://{addr}");
         let release_json = serde_json::json!({
             "tag_name": "v5.7.0",
-            "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.7.0",
+            "html_url": "https://github.com/uwuscutely/genshin-helper/releases/tag/v5.7.0",
             "assets": [
                 {
                     "name": setup_name,
@@ -1709,7 +1709,7 @@ mod tests {
                     sha_hits_srv.fetch_add(1, Ordering::Release);
                 }
 
-                let resp = if path == "/repos/tuanminh26596/Genshin-helper/releases/latest" {
+                let resp = if path == "/repos/uwuscutely/genshin-helper/releases/latest" {
                     if if_none_match.as_deref() == Some(etag_val) {
                         format!(
                             "HTTP/1.1 304 Not Modified\r\nETag: {etag_val}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1834,11 +1834,11 @@ mod tests {
         // 2. Release without SHA256SUMS.txt succeeds with checksum_verified_present = false.
         let no_sums_json = serde_json::json!({
             "tag_name": "v5.7.0",
-            "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.7.0",
+            "html_url": "https://github.com/uwuscutely/genshin-helper/releases/tag/v5.7.0",
             "assets": [
                 {
                     "name": "GenshinHelper-Setup-v5.7.0.exe",
-                    "browser_download_url": "https://github.com/tuanminh26596/Genshin-helper/releases/download/v5.7.0/GenshinHelper-Setup-v5.7.0.exe",
+                    "browser_download_url": "https://github.com/uwuscutely/genshin-helper/releases/download/v5.7.0/GenshinHelper-Setup-v5.7.0.exe",
                     "size": 12345u64
                 }
             ]
@@ -1847,7 +1847,7 @@ mod tests {
 
         let (base_ok, handle_ok) = spawn_mock_http_server(
             vec![(
-                "/repos/tuanminh26596/Genshin-helper/releases/latest".to_owned(),
+                "/repos/uwuscutely/genshin-helper/releases/latest".to_owned(),
                 200,
                 "application/json",
                 no_sums_json,
@@ -1870,7 +1870,7 @@ mod tests {
         // 3. Untrusted installer download host fails closed.
         let evil_json = serde_json::json!({
             "tag_name": "v5.7.0",
-            "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.7.0",
+            "html_url": "https://github.com/uwuscutely/genshin-helper/releases/tag/v5.7.0",
             "assets": [
                 {
                     "name": "GenshinHelper-Setup-v5.7.0.exe",
@@ -1882,7 +1882,7 @@ mod tests {
         .to_string();
         let (base_evil, handle_evil) = spawn_mock_http_server(
             vec![(
-                "/repos/tuanminh26596/Genshin-helper/releases/latest".to_owned(),
+                "/repos/uwuscutely/genshin-helper/releases/latest".to_owned(),
                 200,
                 "application/json",
                 evil_json,
@@ -1909,11 +1909,11 @@ mod tests {
             "name": "Genshin-Helper v5.8.0 Public",
             "body": "## Highlights\r\n- 1-Click verified updater\r\n- Faster tracking\r\n",
             "published_at": "2026-11-26T00:00:00Z",
-            "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.8.0",
+            "html_url": "https://github.com/uwuscutely/genshin-helper/releases/tag/v5.8.0",
             "assets": [
                 {
                     "name": setup_name,
-                    "browser_download_url": format!("https://github.com/tuanminh26596/Genshin-helper/releases/download/v5.8.0/{setup_name}"),
+                    "browser_download_url": format!("https://github.com/uwuscutely/genshin-helper/releases/download/v5.8.0/{setup_name}"),
                     "size": 1024u64
                 }
             ]
@@ -1922,7 +1922,7 @@ mod tests {
 
         let (base_url, handle) = spawn_mock_http_server(
             vec![(
-                "/repos/tuanminh26596/Genshin-helper/releases/latest".to_owned(),
+                "/repos/uwuscutely/genshin-helper/releases/latest".to_owned(),
                 200,
                 "application/json",
                 release_json,

@@ -7,7 +7,7 @@ Copy the section below into the **Notes for Reviewers** field when submitting an
 ## Paste-Ready Reviewer Notes
 
 ```text
-Genshin Helper is an open-source (MIT) Windows desktop companion app + browser extension that mirrors the player's real-time position and direction onto interactive Teyvat map websites (https://github.com/tuanminh26596/Genshin-helper).
+Genshin Helper is an open-source (MIT) Windows desktop companion app + browser extension that mirrors the player's real-time position and direction onto interactive Teyvat map websites (https://github.com/uwuscutely/genshin-helper).
 
 1. No build step / zero obfuscation:
    All JavaScript files inside the uploaded archive are plain, unminified ES6 source files matching the `extension/` folder in the GitHub repository (`scripts/build_firefox_xpi.py` only strips Chromium-only `key` and `offscreen` fields and maps `background.service_worker` to `background.scripts` in `manifest.json`).

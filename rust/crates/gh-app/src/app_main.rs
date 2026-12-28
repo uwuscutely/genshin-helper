@@ -1077,7 +1077,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             })),
             on_open_support: Some(Arc::new(|| {
                 let url = if get_language() == "vi" {
-                    "https://github.com/tuanminh26596/Genshin-helper/blob/main/README.vi.md#%E1%BB%A7ng-h%E1%BB%99-t%C3%A1c-gi%E1%BA%A3-donate"
+                    "https://github.com/uwuscutely/genshin-helper/blob/main/README.vi.md#%E1%BB%A7ng-h%E1%BB%99-t%C3%A1c-gi%E1%BA%A3-donate"
                 } else {
                     "https://ko-fi.com/minmories"
                 };

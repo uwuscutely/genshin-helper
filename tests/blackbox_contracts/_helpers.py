@@ -18,7 +18,7 @@ def expected_app_version() -> tuple[str, str]:
     return ver, f"v{ver}"
 
 PINNED_EXTENSION_ORIGIN = "chrome-extension://nfkijdoblmphmdljfogooajhbldkeojh"
-DOCS_ORIGIN = "https://tuanminh26596.github.io"
+DOCS_ORIGIN = "https://uwuscutely.github.io"
 
 EXPECTED_CORS_HEADERS = {
     "vary": "Origin",

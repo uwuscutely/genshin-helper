@@ -431,7 +431,7 @@ jobs:
             $Commits = @(git log "$PrevTag..$Tag" --no-merges --pretty=format:"- %s (%h)")
           }
           $Lines = [System.Collections.Generic.List[string]]::new()
-          $Lines.Add("## Genshin-Helper $Tag")
+          $Lines.Add("## genshin-helper $Tag")
           $Lines.Add("")
           if ($Commits.Count -gt 0) {
             $Lines.Add("### Changes")
@@ -453,7 +453,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          name: Genshin-Helper ${{ github.ref_name }}
+          name: genshin-helper ${{ github.ref_name }}
           body_path: dist/installer/RELEASE_NOTES.md
           generate_release_notes: false
           files: |

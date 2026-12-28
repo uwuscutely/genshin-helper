@@ -3961,7 +3961,7 @@ const GUIDE_VIDEO_BILIBILI_MATCH = 'https://player.bilibili.com/player.html*';
 const GUIDE_VIDEO_YOUTUBE_MATCH = 'https://www.youtube.com/embed/*';
 const GUIDE_VIDEO_SCRIPT_IDS = ['gh-guide-video-player', 'gh-guide-video-youtube'];
 const GUIDE_VIDEO_REFERER_RULE_ID = 1;
-const GUIDE_VIDEO_REFERER = 'https://tuanminh26596.github.io/Genshin-helper/';
+const GUIDE_VIDEO_REFERER = 'https://uwuscutely.github.io/genshin-helper/';
 
 let guideVideoPort = null;
 let guideVideoHostFrame = null; // Firefox only

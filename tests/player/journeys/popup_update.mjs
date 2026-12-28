@@ -17,14 +17,14 @@ export const world = {
   config: { app_update_mode: 'off', auto_check_app_updates: false },
 };
 
-const RELEASE_URL = 'https://github.com/tuanminh26596/Genshin-helper/releases/tag/v9.9.9';
+const RELEASE_URL = 'https://github.com/uwuscutely/genshin-helper/releases/tag/v9.9.9';
 
 function startMockReleaseServer() {
   const hits = [];
   let port = 0;
   const server = http.createServer((req, res) => {
     hits.push({ method: req.method, url: req.url });
-    if (req.url === '/repos/tuanminh26596/Genshin-helper/releases/latest') {
+    if (req.url === '/repos/uwuscutely/genshin-helper/releases/latest') {
       const payload = {
         tag_name: 'v9.9.9',
         name: 'Genshin Helper v9.9.9',

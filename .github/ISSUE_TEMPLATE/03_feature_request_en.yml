@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         ### 📖 Already Built? Check the Illustrated Guide first
-        [Overview](https://tuanminh26596.github.io/Genshin-helper/?lang=en) · [Control & Audio Chimes](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-audio-cues) · [HUD & Live Radar](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hud-radar) · [Underground](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-underground) · [Routes](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-routes) · [Personal Route Export](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-route-export) · [Route Center & Pick on Web Map](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-route-center) · [Cross-Map Sync](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-crossmap) · [Paimon.moe 1-Tap Wish Import](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-wish) · [All 15 Hotkeys & Gamepad](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hotkeys) · [LAN Mobile Map](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-lan-mobile)
+        [Overview](https://uwuscutely.github.io/genshin-helper/?lang=en) · [Control & Audio Chimes](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-audio-cues) · [HUD & Live Radar](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-hud-radar) · [Underground](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-underground) · [Routes](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-routes) · [Personal Route Export](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-route-export) · [Route Center & Pick on Web Map](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-route-center) · [Cross-Map Sync](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-crossmap) · [Paimon.moe 1-Tap Wish Import](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-wish) · [All 15 Hotkeys & Gamepad](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-hotkeys) · [LAN Mobile Map](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-lan-mobile)
 
         - **Drag / Resize Radar & Mini-HUD:** press **`Alt+F3`**, drag or resize edges/corners, press **`Alt+F3`** again to save.
         - **Toggle / Zoom Radar:** press **``Alt+` ``** to show/hide · hover & scroll **mouse wheel** to zoom (`+2.8`).
@@ -67,9 +67,9 @@ body:
       label: "Required Checklist"
       description: "Please confirm all 3 items before submitting (Genshin-Helper stays strictly 100% passive Computer Vision)."
       options:
-        - label: "I checked the [Illustrated Guide](https://tuanminh26596.github.io/Genshin-helper/?lang=en) and confirmed this feature is not already built."
+        - label: "I checked the [Illustrated Guide](https://uwuscutely.github.io/genshin-helper/?lang=en) and confirmed this feature is not already built."
           required: true
-        - label: "I searched [existing issues](https://github.com/tuanminh26596/Genshin-helper/issues?q=is%3Aissue) to avoid duplicates."
+        - label: "I searched [existing issues](https://github.com/uwuscutely/genshin-helper/issues?q=is%3Aissue) to avoid duplicates."
           required: true
         - label: "Passive CV check: this does NOT require reading/writing game memory, DLL injection, or synthetic input (`SendInput`)."
           required: true

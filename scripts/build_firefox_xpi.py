@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_EXT_DIR = ROOT_DIR / "extension"
-DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/tuanminh26596/Genshin-helper/main/installer/firefox_updates.json"
+DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/uwuscutely/genshin-helper/main/installer/firefox_updates.json"
 DEFAULT_AMO_API_BASE = "https://addons.mozilla.org"
 EXCLUDED_FILENAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 EXCLUDED_SUFFIXES = {".bak", ".orig", ".tmp", ".xpi", ".zip"}

@@ -502,7 +502,7 @@ async function runPlayer(name, b) {
   check('YouTube plays through its embed page',
     yt && last.url === 'https://www.youtube.com/embed/M7lc1UVf-VE?autoplay=1&mute=1&playsinline=1&rel=0&start=4', last.url);
   // Chromium adds the header after the point where this test answers the request.
-  if (name === 'Firefox') check('YouTube gets the Referer it asks for', last.headers.referer === 'https://tuanminh26596.github.io/Genshin-helper/', last.headers);
+  if (name === 'Firefox') check('YouTube gets the Referer it asks for', last.headers.referer === 'https://uwuscutely.github.io/genshin-helper/', last.headers);
   check('no picture of a skipped video is sent',
     !app.frames.some((f) => ((f.sid === 4 || f.sid === 5) && f.jpeg > 0) || (f.sid === 6 && f.jpeg > 0 && Math.abs(f.t - 4) > 3)), app.frames.filter((f) => f.sid === 6)[0]);
   check('one player at a time', (await b.players()) === 1, await b.players());

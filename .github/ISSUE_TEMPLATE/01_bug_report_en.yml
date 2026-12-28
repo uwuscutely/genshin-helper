@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         ### 📖 Check the Illustrated Guide first
-        [Illustrated Encyclopedia](https://tuanminh26596.github.io/Genshin-helper/?lang=en) · [Setup & Permissions](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-install) · [HUD & Live Radar (`Alt+F3` / ``Alt+` ``)](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hud-radar) · [How to capture `Alt+F12` `.zip`](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-bug-report) · [Private Discord `#report-a-bug`](https://discord.gg/FSG2untYs5)
+        [Illustrated Encyclopedia](https://uwuscutely.github.io/genshin-helper/?lang=en) · [Setup & Permissions](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-install) · [HUD & Live Radar (`Alt+F3` / ``Alt+` ``)](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-hud-radar) · [How to capture `Alt+F12` `.zip`](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-bug-report) · [Private Discord `#report-a-bug`](https://discord.gg/FSG2untYs5)
 
         > **Quick checks:** Run Genshin in **Borderless Windowed** or **Windowed** mode (not Exclusive Fullscreen; Windows HDR 10-bit is supported). For position drift or wrong cave floor, **stand still in-game** and press **`Alt+F12`** before Alt+Tabbing.
 
@@ -102,7 +102,7 @@ body:
       label: "Required Checklist"
       description: "Please confirm both items before submitting."
       options:
-        - label: "I checked the [Illustrated Guide & Bug Reporting section](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-lan-diag) and searched [existing issues](https://github.com/tuanminh26596/Genshin-helper/issues?q=is%3Aissue)."
+        - label: "I checked the [Illustrated Guide & Bug Reporting section](https://uwuscutely.github.io/genshin-helper/?lang=en#sec-lan-diag) and searched [existing issues](https://github.com/uwuscutely/genshin-helper/issues?q=is%3Aissue)."
           required: true
         - label: "Privacy check: I did NOT attach HoYoLAB cookies (`ltoken_v2`, `cookie_token`), account tokens, or unblurred UID/personal info."
           required: true

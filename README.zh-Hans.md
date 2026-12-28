@@ -6,16 +6,16 @@
     <a href="README.md">English</a> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a> | <strong>简体中文</strong>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.15.1-38bdf8?style=flat-square" alt="版本 v5.15.1"></a>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tuanminh26596/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
+    <a href="https://github.com/uwuscutely/genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.15.1-38bdf8?style=flat-square" alt="版本 v5.15.1"></a>
+    <a href="https://github.com/uwuscutely/genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/uwuscutely/genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows 10/11 x64">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT 许可证"></a>
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/Download-Setup%20(%E2%89%889%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="下载安装包 v5.15.1（约 9.7 MB）" /></a>
+    <a href="https://github.com/uwuscutely/genshin-helper/releases/latest"><img src="https://img.shields.io/badge/Download-Setup%20(%E2%89%889%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="下载安装包 v5.15.1（约 9.7 MB）" /></a>
     &nbsp;
-    <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans"><img src="https://img.shields.io/badge/Illustrated%20Encyclopedia-13%20Video%20Guides-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="图鉴 — 13 个互动视频指南" /></a>
+    <a href="https://uwuscutely.github.io/genshin-helper/?lang=zh-hans"><img src="https://img.shields.io/badge/Illustrated%20Encyclopedia-13%20Video%20Guides-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="图鉴 — 13 个互动视频指南" /></a>
     &nbsp;
     <a href="https://discord.gg/DdA4qyvqH3"><img src="https://img.shields.io/badge/Discord-Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord 社区" /></a>
   </p>
@@ -40,17 +40,17 @@
 </div>
 
 > [!TIP]
-> **不想看长文？直接看[网页图鉴（13 个视频指南 · VI / EN / JA / RU / 简）](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans)！**
+> **不想看长文？直接看[网页图鉴（13 个视频指南 · VI / EN / JA / RU / 简）](https://uwuscutely.github.io/genshin-helper/?lang=zh-hans)！**
 > 每个功能都有 10–20 秒短片，配有可点击的步骤说明、即时搜索和一键设置链接。
 
 | 主题 | 直达视频指南 |
 | --- | --- |
-| **从零开始安装应用与扩展** | [▶ 完整安装视频与加载 `extension`（`Chrome / Edge / Brave / Firefox`）](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-install) |
-| **`M` 自动同步与 `Alt+F` 标记** | [▶ 为什么 `M` 只同步位置 + AppSample 自动跳过与 360° 追踪](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-sync) |
-| **迷你 HUD、攻略卡片与实时雷达** | [▶ `Alt+H` 攻略卡片、<code>Alt+`</code> 雷达（+2.8× 缩放）与无边框提示](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-hud-radar) |
-| **采集路线与大地图 (`M`) 叠加** | [▶ 四标签路线中心、`#gh-route-drawer`、免筛选 `Alt+F` 与绕行 `Alt+V`](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-routes) · [创建并导出 `.ghroute.json`](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-route-export) |
-| **6 向跨地图同步与 Paimon.moe 一键导入** | [▶ 迁移点位（`HoYoLAB ↔ AppSample ↔ 空荧酒馆`）+ 一键导入祈愿](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-crossmap) |
-| **16 个热键、手柄与问题报告** | [▶ 改键/手柄安全预设 + 保护 UID 的 `Alt+F12` `.zip`](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-hotkeys) |
+| **从零开始安装应用与扩展** | [▶ 完整安装视频与加载 `extension`（`Chrome / Edge / Brave / Firefox`）](https://uwuscutely.github.io/genshin-helper/?lang=zh-hans#sec-install) |
+| **`M` 自动同步与 `Alt+F` 标记** | [▶ 为什么 `M` 只同步位置 + AppSample 自动跳过与 360° 追踪](https://uwuscutely.github.io/genshin-helper/?lang=zh-hans#sec-sync) |
+| **迷你 HUD、攻略卡片与实时雷达** | [▶ `Alt+H` 攻略卡片、<code>Alt+`</code> 雷达（+2.8× 缩放）与无边框提示](https://uwuscutely.github.io/genshin-helper/?lang=zh-hans#sec-hud-radar) |
+| **采集路线与大地图 (`M`) 叠加** | [▶ 四标签路线中心、`#gh-route-drawer`、免筛选 `Alt+F` 与绕行 `Alt+V`](https://uwuscutely.github.io/genshin-helper/?lang=zh-hans#sec-routes) · [创建并导出 `.ghroute.json`](https://uwuscutely.github.io/genshin-helper/?lang=zh-hans#sec-route-export) |
+| **6 向跨地图同步与 Paimon.moe 一键导入** | [▶ 迁移点位（`HoYoLAB ↔ AppSample ↔ 空荧酒馆`）+ 一键导入祈愿](https://uwuscutely.github.io/genshin-helper/?lang=zh-hans#sec-crossmap) |
+| **16 个热键、手柄与问题报告** | [▶ 改键/手柄安全预设 + 保护 UID 的 `Alt+F12` `.zip`](https://uwuscutely.github.io/genshin-helper/?lang=zh-hans#sec-hotkeys) |
 
 ---
 
@@ -81,7 +81,7 @@
 - **控制中心、全深色托盘、OBS 隐私提示与手柄：** 无需滚动的弹窗，带语言下拉菜单，键盘与手柄热键自动保存；全深色 Windows 系统托盘（左键菜单、HUD/雷达开关、语言切换、实时更新进度）；遵循 OBS 设置的提示消息，`Esc` 退出 `Alt + F3` 编辑模式；滚轮缩放迷你 HUD（80–200%）；问题报告中的实时小地图裁剪预览；只读的 `XInput` + HID（`DualSense`、`DualShock 4`、`Switch Pro`）。
 - **手机局域网副屏（`:8766`）、已签名 `.xpi` 与经校验的更新：** Wi-Fi 二维码手机地图，6 位 PIN 自动提交，底部楼层选择面板与拇指操作栏，Mozilla 签名的 Firefox `.xpi`，`SHA256SUMS.txt` + GitHub 构建来源证明，静默自动更新恢复，以及免 UAC 的计划任务（`GenshinHelper_Elevated`）。
 
-> 完整技术说明与截图：请看**[图鉴](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-popup)**。
+> 完整技术说明与截图：请看**[图鉴](https://uwuscutely.github.io/genshin-helper/?lang=zh-hans#sec-popup)**。
 
 | 游戏内迷你 HUD、攻略卡片与实时雷达路线 | 100% 被动识别实证（约 2% CPU · 181 MB 内存） |
 | :---: | :---: |
@@ -108,12 +108,12 @@
 
 ## 快速开始
 
-> ▶ **更喜欢看视频？** 请跟随**[完整安装视频指南](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-install)**（含 `chrome://extensions` / `about:addons` 一键复制按钮）。
+> ▶ **更喜欢看视频？** 请跟随**[完整安装视频指南](https://uwuscutely.github.io/genshin-helper/?lang=zh-hans#sec-install)**（含 `chrome://extensions` / `about:addons` 一键复制按钮）。
 
-1. **安装桌面应用：** 从 [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) 下载 **`GenshinHelper-Setup-v5.15.1.exe`**（约 `9.7 MB`），以**管理员身份**运行 *（没有主窗口，在系统托盘 `^` 中安静运行；首次运行会下载约 15 MB 公开地图数据）*。
+1. **安装桌面应用：** 从 [**GitHub Releases**](https://github.com/uwuscutely/genshin-helper/releases/latest) 下载 **`GenshinHelper-Setup-v5.15.1.exe`**（约 `9.7 MB`），以**管理员身份**运行 *（没有主窗口，在系统托盘 `^` 中安静运行；首次运行会下载约 15 MB 公开地图数据）*。
 2. **加载扩展（只需一次）：** 安装程序会自动打开安装指南：
    - **Chrome / Edge / Brave：** 打开 `chrome://extensions` → **开发者模式** → **加载已解压的扩展程序** → 选择安装目录中的 **`extension` 文件夹**（`C:\Program Files\Genshin Helper\extension`，不是 `manifest.json`）→ 固定图标。
-   - **Firefox 140+：** 将 Releases 中经 Mozilla 签名的 **`GenshinHelper-Firefox-v5.15.1.xpi`** 拖到 Firefox / `about:addons`。
+   - **Firefox 140+：** 如有提供，请将 Releases 中经 Mozilla 签名的 **`GenshinHelper-Firefox-v5.15.1.xpi`** 拖到 Firefox / `about:addons`。
 3. **打开地图并确认 `ON`：** 打开 **HoYoLAB**、**AppSample** 或**空荧酒馆 v3**（已打开则按 `F5`），确认弹窗中显示绿色 **`ON`**。
 4. **无边框 + 按 `M`：** 将原神设为**无边框窗口** *（或点击第 2 个标签中的**无边框启动**）* → 按一次 **`M`**（约 1 秒）→ 开始探索！ *（更新时：重新运行安装包，然后在 `chrome://extensions` 点击**重新加载 ↻**。）*
 
@@ -126,8 +126,8 @@
 前置条件：[Rustup（`msvc` stable）](https://rustup.rs/) 和 Visual Studio Build Tools（C++ 工作负载）。
 
 ```powershell
-git clone https://github.com/tuanminh26596/Genshin-helper.git
-cd Genshin-helper
+git clone https://github.com/uwuscutely/genshin-helper.git
+cd genshin-helper
 
 Copy-Item config.example.json config.json
 cargo build --manifest-path rust/Cargo.toml --release -p gh-app -p gh-host
@@ -165,7 +165,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.p
 | **编辑布局/切换窗口** | `Alt + F3` / `Alt + Q` | 拖动迷你 HUD 与雷达；在迷你 HUD 上滚动滚轮可缩放（80–200%），拖动雷达边缘可调整大小（首次同步前也可用）/在游戏与地图标签页之间切换焦点。 |
 | **切换洞穴楼层/问题报告（`.zip`）** | `Alt + B` / `Alt + F12` | 无需 Alt-Tab，依次切换重叠的洞穴楼层 → 地表 (`G`) → 自动/生成已模糊 UID 的诊断 `.zip`，用于 Discord `#report-a-bug`。（打开地图 `M` 会自动同步位置与洞穴楼层。） |
 
-- **全部 16 个热键 + 手柄安全预设与实时冲突提示：** 见**[图鉴](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-hotkeys)**（`M` 只同步位置，`Alt + F` 才会标记收集点位）。
+- **全部 16 个热键 + 手柄安全预设与实时冲突提示：** 见**[图鉴](https://uwuscutely.github.io/genshin-helper/?lang=zh-hans#sec-hotkeys)**（`M` 只同步位置，`Alt + F` 才会标记收集点位）。
 
 <details>
 <summary><strong>⚙️ 游戏按键保护、手动楼层锁定与 OBS / NVIDIA 录制提示</strong></summary>

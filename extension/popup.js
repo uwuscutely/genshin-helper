@@ -2594,14 +2594,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnNativeHostDownload) {
     btnNativeHostDownload.addEventListener('click', () => {
-      openExternalTab('https://github.com/tuanminh26596/Genshin-helper/releases/latest');
+      openExternalTab('https://github.com/uwuscutely/genshin-helper/releases/latest');
     });
   }
 
   if (btnUipiHelp) {
     btnUipiHelp.addEventListener('click', () => {
       const lang = getActiveLang();
-      openExternalTab(`https://tuanminh26596.github.io/Genshin-helper/?lang=${lang}#sec-hotkeys`);
+      openExternalTab(`https://uwuscutely.github.io/genshin-helper/?lang=${lang}#sec-hotkeys`);
     });
   }
 
@@ -4748,7 +4748,7 @@ document.addEventListener('DOMContentLoaded', () => {
         settings: '#sec-hotkeys'
       };
       const hash = tabHashes[activeTabName] || '#sec-popup';
-      openExternalTab(`https://tuanminh26596.github.io/Genshin-helper/?lang=${lang}${hash}`);
+      openExternalTab(`https://uwuscutely.github.io/genshin-helper/?lang=${lang}${hash}`);
     });
   }
 
@@ -4763,9 +4763,9 @@ document.addEventListener('DOMContentLoaded', () => {
       const rawUrl = (currentUpdateState && typeof currentUpdateState.release_url === 'string')
         ? currentUpdateState.release_url
         : '';
-      const safeUrl = rawUrl.startsWith('https://github.com/tuanminh26596/Genshin-helper/')
+      const safeUrl = rawUrl.startsWith('https://github.com/uwuscutely/genshin-helper/')
         ? rawUrl
-        : 'https://github.com/tuanminh26596/Genshin-helper/releases';
+        : 'https://github.com/uwuscutely/genshin-helper/releases';
       openExternalTab(safeUrl);
     });
   }

@@ -2519,7 +2519,7 @@ async function main() {
         await waitPopup(`!document.getElementById('native-host-banner').hidden`, 'native-host-banner visible');
         await popupPage.eval(`document.getElementById('btn-native-host-download').click()`);
         const nhTabs = await popupPage.eval(`window.__ghOpenedTabs`);
-        if (!nhTabs.some((tab) => tab.url === 'https://github.com/tuanminh26596/Genshin-helper/releases/latest' && tab.active === true)) {
+        if (!nhTabs.some((tab) => tab.url === 'https://github.com/uwuscutely/genshin-helper/releases/latest' && tab.active === true)) {
           throw new Error('btn-native-host-download did not open releases URL: ' + JSON.stringify(nhTabs));
         }
         const nhErrors = await popupPage.eval(`window.__ghMockErrors`);
@@ -2530,7 +2530,7 @@ async function main() {
         await waitPopup(`!document.getElementById('uipi-warning-banner').hidden`, 'uipi-warning-banner visible');
         await popupPage.eval(`document.getElementById('btn-uipi-help').click()`);
         const uipiTabs = await popupPage.eval(`window.__ghOpenedTabs`);
-        if (!uipiTabs.some((tab) => tab.url === 'https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-hotkeys' && tab.active === true)) {
+        if (!uipiTabs.some((tab) => tab.url === 'https://uwuscutely.github.io/genshin-helper/?lang=vi#sec-hotkeys' && tab.active === true)) {
           throw new Error('btn-uipi-help did not open Vietnamese hotkey help URL: ' + JSON.stringify(uipiTabs));
         }
         await popupPage.eval(`document.getElementById('btn-uipi-dismiss').click()`);

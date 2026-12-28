@@ -12,8 +12,8 @@ Prerequisites:
 - **Node.js 20+** (for Extension JS syntax/runtime checks) & **Python 3.12+** (only for stdlib-based release/audit/black-box tooling; `cv2`+`numpy` in `.venv` only needed for optional `cv-heavy` Python-oracle parity benchmarks)
 
 ```powershell
-git clone https://github.com/tuanminh26596/Genshin-helper.git
-cd Genshin-helper
+git clone https://github.com/uwuscutely/genshin-helper.git
+cd genshin-helper
 Copy-Item config.example.json config.json
 ```
 

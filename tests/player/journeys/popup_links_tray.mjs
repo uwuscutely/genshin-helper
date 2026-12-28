@@ -58,13 +58,13 @@ export async function run(w, t) {
     let popup = await openConnected(w);
     await expectTarget('Guide button on Control tab opens docs #sec-popup',
       () => click(popup, '#btn-guide-open'),
-      'https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-popup');
+      'https://uwuscutely.github.io/genshin-helper/?lang=vi#sec-popup');
 
     popup = await openConnected(w);
     await click(popup, '#tab-btn-settings');
     await expectTarget('Guide button on Settings tab opens docs #sec-hotkeys',
       () => click(popup, '#btn-guide-open'),
-      'https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-hotkeys');
+      'https://uwuscutely.github.io/genshin-helper/?lang=vi#sec-hotkeys');
 
     popup = await openConnected(w);
     await expectTarget('Footer Discord button opens community invite',
@@ -154,7 +154,7 @@ export async function run(w, t) {
     await expectTrayOpen('tray open_config_dir opens config directory', 'open_config_dir',
       (p) => p.toLowerCase() === app.roaming.toLowerCase());
     await expectTrayOpen('tray open_support in Vietnamese opens README.vi donate anchor', 'open_support',
-      (u) => u.startsWith('https://github.com/tuanminh26596/Genshin-helper/blob/main/README.vi.md#'));
+      (u) => u.startsWith('https://github.com/uwuscutely/genshin-helper/blob/main/README.vi.md#'));
 
     // Tray language switch: VI -> EN (support link switches to Ko-fi!) -> VI.
     await app.tray('lang:en');

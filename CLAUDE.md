@@ -2,14 +2,14 @@
 <!-- gitnexus:keep -->
 # GitNexus — Code Intelligence
 
-This project is indexed by GitNexus as **Genshin-Helper**. Use the `gitnexus` CLI from the project root (the MCP server is off). Details: the `gitnexus-cli` skill.
+Use the `gitnexus` CLI from the project root or the GitNexus MCP tools when connected. Select `genshin-helper` if several repositories are indexed. Check `gitnexus status` before relying on the local index.
 
 - **MUST run impact analysis before editing any symbol**: `gitnexus impact <symbol>`. Report the blast radius (direct callers, affected processes, risk level) to the user, and warn them before editing when the risk is HIGH or CRITICAL.
-- "No callers" or risk UNKNOWN is not proof that a change is safe: confirm with `rg <symbol>`.
+- If the analysis finds no callers, reports UNKNOWN risk, or provides only a lower bound, check references with `rg <symbol>` before editing.
 - **MUST run `gitnexus detect-changes` before committing** to check that only the expected symbols and flows are affected.
 - Unfamiliar code: `gitnexus query "<concept>"` for execution flows, `gitnexus context <symbol>` for callers and callees.
 - NEVER rename with blind find-and-replace: find every use with `gitnexus context <symbol>` and `rg`, then edit.
-- Index behind the code: `gitnexus analyze --index-only` (about 2 minutes or more).
+- To create or refresh the local index, run `gitnexus analyze --index-only --name genshin-helper --max-file-size 2048`. Add `--embeddings` to refresh semantic search. The larger file limit includes `extension/page_main.js`. Keep `.gitnexus/` out of Git.
 
 <!-- gitnexus:end -->
 

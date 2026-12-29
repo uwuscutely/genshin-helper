@@ -1393,9 +1393,90 @@
 
   // MapGenie uses Mapbox-style [longitude, latitude]. Keep the shared runtime's
   // [north, east] convention, in projected degrees so scale is constant in Y.
+  // Mapbox uses geographic degrees. Both the desktop matcher and the manual
+  // fit need a flat plane, with north positive and the same units on both axes.
+  function mapGenieNorth(lat) {
+    return Math.asinh(Math.tan(lat * Math.PI / 180)) * 180 / Math.PI;
+  }
+
+  function mapGenieLandmarks(ctx) {
+    const values = items => Array.isArray(items) ? items :
+      items && typeof items === 'object' ? Object.values(items) : [];
+    const categories = new Map();
+    const points = new Map();
+    const kind = name => {
+      if (typeof name !== 'string') return null;
+      const label = name.trim().toLowerCase().replace(/[-_]+/g, ' ');
+      if (/^(?:statues? of (?:the )?(?:seven|7)(?=\b|\d)|七天神像|статуя семи архонтов|thất thiên thần tượng)/.test(label)) return 'statue';
+      return /^(?:teleporters?|teleport(?:ation)? (?:waypoints?|points?)|waypoints?)(?=\b|\d)/.test(label) ||
+        /^(?:传送锚点|傳送錨點|ワープポイント|точка телепортации|điểm dịch chuyển)/.test(label) ? 'waypoint' : null;
+    };
+    function addCategories(items) {
+      for (const [id, cat] of Object.entries(items || {})) {
+        const type = kind(cat?.title) || kind(cat?.name) || kind(cat?.slug);
+        if (cat?.id != null || !Array.isArray(items)) categories.set(String(cat?.id ?? id), type);
+      }
+    }
+    const number = v => typeof v === 'number' || (typeof v === 'string' && v.trim()) ? Number(v) : NaN;
+    function add(item, hint) {
+      if (!item || (item.geometry && item.geometry.type !== 'Point')) return;
+      const p = item.properties || item;
+      const category = String(p.category_id ?? p.categoryId ?? p.category?.id ?? p.category);
+      const type = categories.has(category) ? categories.get(category) :
+        kind(p.category?.title) || kind(p.category?.name) || kind(p.category) ||
+        kind(p.category_name) || kind(p.title) || kind(p.name) || kind(p.icon) || hint;
+      if (!type) return;
+      const coords = item.geometry?.coordinates;
+      const x = number(coords ? coords[0] : p.longitude ?? p.lng);
+      const lat = number(coords ? coords[1] : p.latitude ?? p.lat);
+      if (!Number.isFinite(x) || !Number.isFinite(lat) || Math.abs(x) > 180 || Math.abs(lat) > 85.05113) return;
+      const id = x.toFixed(6) + ',' + lat.toFixed(6);
+      if (!points.has(id) || type === 'statue') {
+        points.set(id, { x, y: mapGenieNorth(lat), is_statue: type === 'statue' });
+      }
+    }
+
+    // Prefer the whole map catalogue. Only coordinates and the statue flag
+    // leave the page, never descriptions, user data or collection progress.
+    const data = window.mapData;
+    addCategories(data?.categories);
+    for (const group of values(data?.groups)) addCategories(group?.categories);
+    for (const el of document.querySelectorAll('[data-category-id], [id^="category-"], .category[data-id]')) {
+      const type = kind(el.getAttribute('title')) || kind(el.textContent);
+      if (type) categories.set(el.dataset.categoryId || el.dataset.id || el.id.slice(9), type);
+    }
+    for (const item of values(data?.locations)) {
+      if (data?.map?.id != null && item?.map_id != null && String(item.map_id) !== String(data.map.id)) continue;
+      add(item);
+    }
+    // GeoJSON is also available on maps that populate locations after boot.
+    // Never change the player's active filters or fetch private endpoints.
+    if (points.size < 12) {
+      const sources = ctx.raw.getStyle?.()?.sources || {};
+      for (const [id, source] of Object.entries(sources)) {
+        if (source.type !== 'geojson') continue;
+        const hint = kind(id) || categories.get(id.replace(/^category-/, ''));
+        const features = source.data?.features || ctx.raw.querySourceFeatures?.(id);
+        if (Array.isArray(features)) for (const feature of features) add(feature, hint);
+      }
+    }
+    return [...points.values()].sort((a, b) => Number(b.is_statue) - Number(a.is_statue)).slice(0, 1200);
+  }
+
+  function validMapGenieAlignment(tf, count) {
+    // The generic solver can return a fit from only three coincident points.
+    // Demand wider agreement for Teyvat, including a near-uniform north-up scale.
+    const validAxes = a => CT.isValidTransform({ base: a }) && a.ax > 0 && a.ax < 1 &&
+      a.cy < 0 && Math.abs(1 + a.cy / a.ax) <= 0.06 && Math.abs(a.bx) <= 360 && Math.abs(a.dy) <= 360;
+    return tf?.provider === 'mapgenie' && tf.map_id === 2 && tf.source === 'auto_calibrated' &&
+      !tf.swap_lat_lng && validAxes(tf.base) && Number.isInteger(tf.base.anchor_count) && tf.base.anchor_count >= 6 &&
+      Number.isInteger(tf.matched_anchors) && tf.matched_anchors >= Math.max(8, Math.ceil(count * 0.15)) &&
+      Number.isFinite(tf.rmse_canonical) && tf.rmse_canonical >= 0 && tf.rmse_canonical <= 8 &&
+      Array.isArray(tf.zones) && tf.zones.every(z => validAxes(z?.affine));
+  }
+
   function mapGenieMap(raw) {
-    const north = lat => Math.asinh(Math.tan(lat * Math.PI / 180)) * 180 / Math.PI;
-    const fromGL = p => ({ lat: north(p.lat), lng: p.lng });
+    const fromGL = p => ({ lat: mapGenieNorth(p.lat), lng: p.lng });
     const toGL = ll => [ll.lng ?? ll[1], Math.atan(Math.sinh((ll.lat ?? ll[0]) * Math.PI / 180)) * 180 / Math.PI];
     const container = raw.getContainer();
     const listen = (method, names, fn) => {
@@ -1462,15 +1543,76 @@
     const button = document.createElement('button');
     button.type = 'button';
     button.style.cssText = 'background:#f5dfaf;color:#162237;border:0;border-radius:5px;padding:6px 10px;cursor:pointer;white-space:nowrap;font:inherit';
-    bar.append(msg, button);
+    const retry = button.cloneNode(false);
+    retry.id = 'gh-mapgenie-auto';
+    bar.append(msg, button, retry);
     document.body.append(bar);
     let first = null, resumeFollow = false;
+    let generation = 0, nextAttempt = 0, delay = 2000, busy = false;
+    let state = CT.getTransform('mapgenie', 2)?.source || 'searching';
     const idle = () => {
       first = null;
       ctx.picking = false;
-      msg.textContent = 'MapGenie';
-      button.textContent = CT.getTransform('mapgenie', 2) ? tr('page.mapgenie.redo', null, 'Recalibrate') : tr('page.mapgenie.start', null, 'Calibrate');
+      const current = CT.getTransform('mapgenie', 2);
+      const labels = {
+        searching: tr('page.mapgenie.searching', null, 'Finding landmarks…'),
+        waiting: tr('page.mapgenie.waiting', null, 'Waiting for more landmarks'),
+        failed: tr('page.mapgenie.failed', null, 'No reliable match yet'),
+        auto_calibrated: tr('page.mapgenie.aligned', null, 'Auto-aligned'),
+        manual: tr('page.mapgenie.manual', null, 'Manual alignment')
+      };
+      msg.textContent = 'MapGenie · ' + labels[state];
+      button.textContent = current ? tr('page.mapgenie.redo', null, 'Recalibrate') : tr('page.mapgenie.start', null, 'Calibrate');
+      retry.textContent = tr('page.mapgenie.auto', null, 'Auto');
+      retry.hidden = busy || state === 'auto_calibrated';
     };
+    // The shared runtime calls this on startup, reconnect, periodic checks
+    // and position frames. Do no catalogue work on the frame-by-frame path.
+    ctx.autoCalibrate = async (force, requested = false) => {
+      if (busy || ctx.picking || (!requested && CT.getTransform('mapgenie', 2)) ||
+          (!force && Date.now() < nextAttempt)) return;
+      const ticket = ++generation;
+      busy = true;
+      try {
+        const anchors = MapGenieAdapter.collectCalibrationAnchors(ctx);
+        if (anchors.length < 8) {
+          state = 'waiting';
+          return;
+        }
+        state = 'searching';
+        idle();
+        const response = await extRequest('/calibrate_provider', {
+          method: 'POST',
+          body: { provider: 'mapgenie', map_id: 2, swap_lat_lng: false, expected_y_flip: true, anchors }
+        });
+        if (ticket !== generation || !MapGenieAdapter.isAlive(ctx)) return;
+        const tf = response?.data?.transform;
+        if (!response?.ok || !response.data?.ok || !validMapGenieAlignment(tf, anchors.length)) {
+          state = 'failed';
+          return;
+        }
+        CT.setTransform('mapgenie', 2, tf);
+        state = 'auto_calibrated';
+        // Only a deliberate switch from manual mode replaces a saved fit.
+        if (requested) {
+          try { localStorage.removeItem(key); } catch {}
+        }
+        const fix = ctx.lastFix;
+        if (fix?.map_id === 2 && Date.now() - fix.time <= 15000) {
+          handlePositionEvent(fix, { isManualSync: autoPanPinned && !document.hidden, keepZoom: true });
+        }
+      } catch {
+        if (ticket === generation) state = 'failed';
+      } finally {
+        if (ticket === generation) {
+          busy = false;
+          nextAttempt = Date.now() + delay;
+          delay = Math.min(60000, delay * 2);
+          idle();
+        }
+      }
+    };
+    retry.onclick = () => ctx.autoCalibrate(true, true);
     idle();
     const unsubscribe = window.GHI18n?.onChange?.(() => { if (!ctx.picking) idle(); });
     button.onclick = () => {
@@ -1480,6 +1622,10 @@
         ensureRecenterBtn();
         return;
       }
+      generation++;
+      busy = false;
+      state = CT.getTransform('mapgenie', 2)?.source || 'waiting';
+      retry.hidden = true;
       ctx.picking = true;
       resumeFollow = autoPanPinned;
       autoPanPinned = false;
@@ -1509,6 +1655,7 @@
         msg.textContent = tr('page.mapgenie.retry', null, 'Check the second waypoint or choose one farther away.');
         return;
       }
+      state = 'manual';
       idle();
       try { localStorage.setItem(key, JSON.stringify(base)); }
       catch { msg.textContent = tr('page.mapgenie.temporary', null, 'Aligned for this tab only'); }
@@ -1516,6 +1663,7 @@
     }
     container.addEventListener('click', pick, true);
     return () => {
+      generation++;
       container.removeEventListener('click', pick, true);
       unsubscribe?.();
       bar.remove();
@@ -1538,7 +1686,7 @@
     getCurrentMapId: () => 2,
     switchMap: () => false,
     ratioToZoom: ctx => ctx.map.getZoom(),
-    collectCalibrationAnchors: () => [],
+    collectCalibrationAnchors: mapGenieLandmarks,
     collectVisiblePins: () => [],
     getFilterSignature: () => '',
     markPin: async () => ({ ok: false, error: 'unsupported' })
@@ -2778,6 +2926,7 @@
 
   async function ensureCalibrated(ctx, force = false) {
     if (!ctx || calibrationInFlight) return;
+    if (ctx.autoCalibrate) return ctx.autoCalibrate(force);
     const mapId = activeAdapter.getCurrentMapId(ctx);
     const nowTs = Date.now();
     if (

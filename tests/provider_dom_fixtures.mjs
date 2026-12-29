@@ -224,7 +224,7 @@ function buildMockBridgeAndMapScript() {
       } else if (rec.path === '/nearby_pins' || rec.path === '/tab_visibility' || rec.path === '/report_state') {
         data = { ok: true, is_owner: true };
       } else if (rec.path === '/calibrate_provider') {
-        data = { ok: true, transform: null };
+        data = { ok: true, transform: rec.body?.provider === 'mapgenie' ? window.mockFit || null : null };
       } else if (rec.path === '/route') {
         const act = rec.body && rec.body.action ? String(rec.body.action) : '';
         if (rec.method === 'GET' || act === 'status') {
@@ -480,6 +480,23 @@ function buildMapGenieHtml() {
     <div id="gl" style="position:relative"><canvas width="800" height="600"></canvas></div>
     <script>
       ${buildMockBridgeAndMapScript()}
+      window.loadLandmarks = () => {
+        const locations = Array.from({ length: 12 }, (_, i) => ({
+          map_id: 1, category_id: i < 4 ? 11 : 12, longitude: String(24 + i / 10),
+          latitude: String(Math.atan(Math.sinh((38 - i * i / 100) * Math.PI / 180)) * 180 / Math.PI)
+        }));
+        window.mapData = { map: { id: 1 }, groups: [{ categories: [
+          { id: 11, title: 'Statue of the 7' }, { id: 12, title: 'Teleporter' },
+          { id: 13, title: 'Shrine' }, { id: 14, title: 'Shop' }
+        ] }], locations: [...locations, locations[0],
+          { category_id: 13, title: 'Teleporter', longitude: 30, latitude: 32 },
+          { category_id: 14, longitude: 31, latitude: 32 },
+          { category_id: 12, longitude: '', latitude: 32 },
+          { category_id: 12, longitude: 32, latitude: 32, map_id: 9 }] };
+        window.mockFit = { provider: 'mapgenie', map_id: 2, swap_lat_lng: false,
+          source: 'auto_calibrated', matched_anchors: 12, rmse_canonical: 0.8, zones: [],
+          base: { ax: 0.0002, bx: 24, cy: -0.0002, dy: 38, anchor_count: 12 } };
+      };
       const canvas = document.querySelector('canvas');
       const listeners = new Map();
       let center = [24, 36];
@@ -1108,6 +1125,43 @@ async function main() {
     // 1. AppSample Offline Fixture Suite (a, b, c, e, f, g)
     // =========================================================================
     await navigateAndLoad(MAPGENIE_URL, { waitBridge: true });
+    const automatic = await page.eval(`(async () => {
+      const b = window.__GH_BRIDGE__;
+      const ctx = b.getContext();
+      const requests = () => window.__ghRequests.filter(r => r.path === '/calibrate_provider');
+      const empty = !requests().length && !b.getTransform();
+      window.loadLandmarks();
+      window.mockFit.rmse_canonical = 15;
+      await b.calibrateNow();
+      const rejected = !b.getTransform() && requests().length === 1;
+      const { anchors, expected_y_flip, swap_lat_lng } = requests()[0].body;
+      const correct = anchors.length === 12 && anchors.filter(a => a.is_statue).length === 4 &&
+        anchors.every(a => Object.keys(a).length === 3) && expected_y_flip && !swap_lat_lng &&
+        Math.abs(anchors[1].y - 37.99) < 1e-7 && anchors[1].x === 24.1;
+      window.mockFit.rmse_canonical = 0.8;
+      window.mockFit.matched_anchors = 4;
+      await b.calibrateNow();
+      const sparse = !b.getTransform();
+      window.mockFit.matched_anchors = 12;
+      document.body.insertAdjacentHTML('beforeend', '<div data-category-id="11">Statue of the 764</div><div id="category-12">Teleporter680</div>');
+      const features = window.mapData.locations.slice(0,12).map(p => ({
+        properties: { category_id: p.category_id }, geometry: { type: 'Point', coordinates: [+p.longitude,+p.latitude] }
+      }));
+      window.mapData = null;
+      ctx.raw.getStyle = () => ({ sources: { pins: { type: 'geojson', data: { features } } } });
+      b.handleServerEvent({ type: 'LIVE_POSITION', map_id: 2, lat: 800, lng: 600, heading: 45 });
+      window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'CONNECTION_STATUS', connected: true }, location.origin);
+      const deadline = performance.now() + 3000;
+      while (Math.abs(window.map.getCenter().lng - 24.12) > 1e-6 && performance.now() < deadline)
+        await new Promise(requestAnimationFrame);
+      await b.calibrateNow();
+      const followed = Math.abs(window.map.getCenter().lng - 24.12) < 1e-6 && !!document.getElementById('gh-player-marker-dom');
+      const aligned = b.getTransform()?.source === 'auto_calibrated' && requests().length === 3 &&
+        JSON.stringify(requests()[2].body.anchors) === JSON.stringify(anchors);
+      return { empty, rejected, sparse, correct, followed, aligned };
+    })()`);
+    record('mapgenie_auto_alignment', Object.values(automatic).every(Boolean), JSON.stringify(automatic));
+    await navigateAndLoad(MAPGENIE_URL, { waitBridge: true });
     const genie = await page.eval(`(async () => {
       const b = window.__GH_BRIDGE__;
       b.getContext();
@@ -1148,6 +1202,19 @@ async function main() {
     record('mapgenie_calibration_follow_heading_submap', genie.ok, JSON.stringify(genie));
     await navigateAndLoad(MAPGENIE_URL, { waitBridge: true });
     record('mapgenie_persistence', await page.eval("window.__GH_BRIDGE__.getTransform()?.source === 'manual'"), 'reload');
+    const restoredAuto = await page.eval(`(async () => {
+      window.loadLandmarks();
+      const b = window.__GH_BRIDGE__;
+      await b.calibrateNow();
+      if (b.getTransform()?.source !== 'manual' || window.__ghRequests.some(r => r.path === '/calibrate_provider')) return false;
+      document.getElementById('gh-mapgenie-auto').click();
+      const deadline = performance.now() + 2000;
+      while (b.getTransform()?.source !== 'auto_calibrated' && performance.now() < deadline)
+        await new Promise(requestAnimationFrame);
+      return b.getTransform()?.source === 'auto_calibrated' && !localStorage.getItem('gh_mapgenie_teyvat_mercator_v1');
+    })()`);
+    record('mapgenie_manual_to_auto', restoredAuto, 'explicit switch');
+
 
     await navigateAndLoad(APPSAMPLE_URL, { waitBridge: true });
 

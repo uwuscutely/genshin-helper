@@ -71,11 +71,13 @@
 
 Use this fork’s unpacked `extension/` with the desktop helper. The upstream installer ships its own extension. In Chrome or Edge, enable Developer mode on the Extensions page, disable any other copy of Genshin Helper and choose **Load unpacked**. Select the folder containing `manifest.json`.
 
-1. Select **MapGenie** in the extension and click **Open Map**. Leave the map north up. Complete any site challenge first.
-2. Teleport to a surface waypoint in Teyvat. Press **M** in game to get a fix. In the browser, click **Calibrate**, zoom in and click the same waypoint on the map.
-3. Teleport to a distant waypoint on the same landmass. Wait for the new position to sync, then click that waypoint on MapGenie. The map follows you automatically. Drag to explore and use the recenter button to resume.
+1. Start the desktop helper. Select **MapGenie** in the extension, click **Open Map** and keep Teyvat north up. Complete any site challenge and let the map load.
+2. Look for **Auto-aligned**. The extension sends landmark coordinates and statue flags to the local helper for matching. It checks the fit each time the page loads. If you previously saved a manual alignment, click **Auto** once to switch. Your saved alignment stays in place until the match succeeds.
+3. Press **M** in game to get a position fix. Drag the browser map to explore and use the recenter button to resume following.
 
-The extension saves the alignment in MapGenie’s local browser storage. Use **Recalibrate** if the map shifts or the marker drifts in another region. The fit assumes a uniform scale and cannot correct separately offset islands. Submaps, floor changes, pin data, marking and progress import are unsupported. If the calibration button is missing after the map loads, reload the tab and check extension site access. The adapter needs a Mapbox-compatible map exposed by the page.
+If the extension is waiting for landmarks, enable **Teleporter** and **Statue of the 7**, zoom out and click **Auto** to retry. It needs at least eight distinct landmarks and rejects unreliable matches. If the bar is missing, check extension site access and reload the tab. This experimental adapter needs the page to expose a Mapbox-compatible map and readable landmark data for automatic alignment.
+
+**Manual fallback.** If matching fails or the marker drifts, teleport to a surface waypoint, press **M**, click **Calibrate** or **Recalibrate**, then click that waypoint on MapGenie. Teleport to a distant waypoint on the same landmass, wait for the new fix and click the second waypoint. Manual alignment is saved in MapGenie’s local browser storage and assumes a uniform scale. Submaps, floor changes, pin data, marking and progress import are unsupported.
 
 > **Tip (Overwolf Travel Guide import):** In the Importer's **Appsample** panel, drop the `.ldb` and `.log` files from `%LOCALAPPDATA%\Overwolf\CefBrowserCache\Default\Local Storage\leveldb` (built-in step-by-step guide included in the UI) — or a `{ collected: { "<id>": <timestamp> } }` `.json` backup — while any **AppSample** tab is open (guest mode works, no login needed). The extension parses only Travel Guide's `genshin-collected` key locally in your browser, resolves coordinates via AppSample, and syncs to **HoYoLAB** or **Kongying** (and to AppSample via `HoYoLAB → AppSample`).
 

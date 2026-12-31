@@ -7,7 +7,7 @@ import { closePopup, openConnected, photographPopup, untilSurface } from '../lib
 import { backToGame, fixture, importRoute, openRoutePage, walk } from '../lib/routes.mjs';
 
 export const id = 'all-hotkeys';
-export const title = 'Ghi và lưu phím tắt mới cho đủ 16 hành động trong 1 lần mở popup, rồi kiểm tra trong game: mỗi phím mới thực hiện đúng chức năng, mỗi phím cũ đi xuyên vào game';
+export const title = 'Ghi và lưu phím tắt mới cho đủ 17 hành động trong 1 lần mở popup, rồi kiểm tra trong game: mỗi phím mới thực hiện đúng chức năng, mỗi phím cũ đi xuyên vào game';
 export const covers = [
   'popup:rec-box-switch', 'popup:rec-box-debug',
   'popup:rec-box-nav_mark', 'popup:rec-box-nav_undo',
@@ -15,6 +15,7 @@ export const covers = [
   'popup:rec-box-nav_guide', 'popup:rec-box-nav_guide_next',
   'popup:rec-box-nav_detour', 'popup:rec-box-nav_floor',
   'popup:rec-box-nav_toggle', 'popup:rec-box-radar_toggle',
+  'popup:rec-box-world_map_toggle',
   'popup:rec-box-route_prev', 'popup:rec-box-route_next',
   'popup:rec-box-route_stop', 'popup:rec-box-nav_layout',
   'popup:btn-save-hotkeys',
@@ -22,7 +23,7 @@ export const covers = [
 ];
 export const world = { session: 'sess_20261127_011306', account: {}, frames: 'full' };
 
-// 16 Alt+<letter> bindings completely disjoint from all 16 defaults.
+// 17 Alt+<key> bindings completely disjoint from all 17 defaults.
 const ACTIONS = [
   { act: 'switch', oldKey: 'alt+q', newKey: 'alt+a', letter: 'a' },
   { act: 'debug', oldKey: 'alt+f12', newKey: 'alt+c', letter: 'c' },
@@ -32,22 +33,24 @@ const ACTIONS = [
   { act: 'nav_unlock', oldKey: 'alt+f2', newKey: 'alt+j', letter: 'j' },
   { act: 'nav_guide', oldKey: 'alt+h', newKey: 'alt+k', letter: 'k' },
   { act: 'nav_guide_next', oldKey: 'alt+n', newKey: 'alt+l', letter: 'l' },
-  { act: 'nav_detour', oldKey: 'alt+v', newKey: 'alt+m', letter: 'm' },
+  { act: 'nav_detour', oldKey: 'alt+v', newKey: 'alt+z', letter: 'z' },
   { act: 'nav_floor', oldKey: 'alt+b', newKey: 'alt+o', letter: 'o' },
   { act: 'nav_toggle', oldKey: 'alt+x', newKey: 'alt+p', letter: 'p' },
   { act: 'radar_toggle', oldKey: 'alt+`', newKey: 'alt+r', letter: 'r' },
+  { act: 'world_map_toggle', oldKey: 'alt+m', newKey: 'alt+f8', key: 'F8', code: 'F8', vk: 119, wantDisp: 'Alt + F8' },
   { act: 'route_prev', oldKey: 'alt+f5', newKey: 'alt+s', letter: 's' },
   { act: 'route_next', oldKey: 'alt+f6', newKey: 'alt+u', letter: 'u' },
   { act: 'route_stop', oldKey: 'alt+f7', newKey: 'alt+w', letter: 'w' },
   { act: 'nav_layout', oldKey: 'alt+f3', newKey: 'alt+y', letter: 'y' },
 ];
 
-async function sendAltLetter(tab, letter) {
-  const vk = letter.toUpperCase().charCodeAt(0);
-  const code = `Key${letter.toUpperCase()}`;
+async function sendAltKey(tab, item) {
+  const key = item.key || item.letter;
+  const vk = item.vk || item.letter.toUpperCase().charCodeAt(0);
+  const code = item.code || `Key${item.letter.toUpperCase()}`;
   await tab.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Alt', code: 'AltLeft', windowsVirtualKeyCode: 18, modifiers: 1 });
-  await tab.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: letter, code, windowsVirtualKeyCode: vk, modifiers: 1 });
-  await tab.send('Input.dispatchKeyEvent', { type: 'keyUp', key: letter, code, windowsVirtualKeyCode: vk, modifiers: 1 });
+  await tab.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, modifiers: 1 });
+  await tab.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, modifiers: 1 });
   await tab.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Alt', code: 'AltLeft', windowsVirtualKeyCode: 18, modifiers: 0 });
 }
 
@@ -60,17 +63,18 @@ export async function run(w, t) {
   const { app } = w;
   await startAtChests(w);
 
-  // 1. Record all 16 new bindings in a single popup visit and click Save.
+  // 1. Record all 17 new bindings in a single popup visit and click Save.
   const popup = await openConnected(w);
   await click(popup, '#tab-btn-settings');
   await untilPage(popup, `document.querySelector('#hk-kb-view').checkVisibility()`, 3000, 'keyboard hotkeys tab');
 
-  for (const { act, letter } of ACTIONS) {
+  for (const item of ACTIONS) {
+    const { act } = item;
     const boxSel = `#rec-box-${act}`;
     await click(popup, boxSel);
     await untilPage(popup, `document.querySelector(${JSON.stringify(boxSel)}).classList.contains('is-recording')`, 2500, `recording ${act}`);
-    await sendAltLetter(popup, letter);
-    const wantDisp = `Alt + ${letter.toUpperCase()}`;
+    await sendAltKey(popup, item);
+    const wantDisp = item.wantDisp || `Alt + ${item.letter.toUpperCase()}`;
     await untilPage(popup, `document.querySelector('#rec-display-${act}').textContent.trim() === ${JSON.stringify(wantDisp)}`, 3000, `${act} set to ${wantDisp}`);
   }
 
@@ -90,7 +94,7 @@ export async function run(w, t) {
     40,
   );
   const cfg = app.config();
-  t.check('all 16 newly recorded hotkeys save to config.json in one popup visit', Boolean(saved && allSaved),
+  t.check('all 17 newly recorded hotkeys save to config.json in one popup visit', Boolean(saved && allSaved),
     ACTIONS.filter(({ act, newKey }) => cfg[`hotkey_${act}`] !== newKey).map(({ act }) => [act, cfg[`hotkey_${act}`]]));
   await photographPopup(popup, t.dir, 'all_bindings');
   await closePopup(w);
@@ -150,10 +154,10 @@ export async function run(w, t) {
   const undoneOk = await waitUntil(() => !w.account.markedIds(2).includes(Number(CHESTS.shipment.id)), 8000, 60);
   t.check('nav_undo (alt+g) unmarks the chest on HoYoLAB', Boolean(undoneOk), w.account.markedIds(2));
 
-  // 8. nav_detour (alt+v -> alt+m): quick detour locks nearest chest, then unlock with alt+j.
+  // 8. nav_detour (alt+v -> alt+z): quick detour locks nearest chest, then unlock with alt+j.
   await checkOldPasses('nav_detour', 'alt+v');
-  await pressNew('nav_detour', 'alt+m');
-  t.check('nav_detour (alt+m) starts a quick detour',
+  await pressNew('nav_detour', 'alt+z');
+  t.check('nav_detour (alt+z) starts a quick detour',
     await untilReads(app, 'nav_hud', 'Rẽ nhanh', 3000), await app.read('nav_hud'));
   await app.press('alt+j');
   await untilTargeted(w, CHESTS.shipment, false, 4000);
@@ -275,6 +279,22 @@ export async function run(w, t) {
   await pressNew('debug', 'alt+c');
   const newDiagFolder = await waitUntil(() => diagFolders(app).find((f) => !diagBefore.includes(f)), 6000, 80);
   t.check('debug (alt+c) writes a new diagnostic snapshot folder', Boolean(newDiagFolder), diagFolders(app));
+
+  // 15. world_map_toggle (alt+m -> alt+f8): opens and closes the native World Map.
+  await checkOldPasses('world_map_toggle', 'alt+m');
+  await pressNew('world_map_toggle', 'alt+f8');
+  const wmOpened = await waitUntil(async () => {
+    const st = await app.send('wm_state');
+    return st && st.open === true ? st : null;
+  }, 5000, 60);
+  t.check('world_map_toggle (alt+f8) opens the native World Map', Boolean(wmOpened), wmOpened);
+  await app.send('wm_set_fg', { fg: true });
+  await pressNew('world_map_toggle', 'alt+f8');
+  const wmClosed = await waitUntil(async () => {
+    const st = await app.send('wm_state');
+    return st && st.open === false ? st : null;
+  }, 5000, 60);
+  t.check('world_map_toggle (alt+f8) closes the native World Map when foreground', Boolean(wmClosed), wmClosed);
 
   // Route keys. route_next (alt+f6 -> alt+u), route_prev (alt+f5 -> alt+s), route_stop (alt+f7 -> alt+w).
   const routePage = await openRoutePage(w, 'import');

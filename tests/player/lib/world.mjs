@@ -10,16 +10,42 @@ import { installFakeAccount } from './fake_hoyolab.mjs';
 export const MAP_URL = (mapId = 2, lang = 'vi-vn') =>
   `https://act.hoyolab.com/ys/app/interactive-map/index.html?lang=${lang}#/map/${mapId}`;
 
+// HoYoLAB mounts a 0x0 opacity:0 .reflow-hacker div with an infinite CSS animation that
+// drives 165 Hz Blink Layerize (~1 full CPU core per world) without drawing anything.
+const NO_REFLOW_SCRIPT = `(() => {
+  if (location.host !== 'act.hoyolab.com') return;
+  const stop = () => {
+    if (!document.head) return false;
+    if (!document.getElementById('__gh_player_no_reflow')) {
+      const s = document.createElement('style');
+      s.id = '__gh_player_no_reflow';
+      s.textContent = '.reflow-hacker{animation:none!important}';
+      document.head.appendChild(s);
+    }
+    return true;
+  };
+  if (!stop()) {
+    const mo = new MutationObserver(() => { if (stop()) mo.disconnect(); });
+    mo.observe(document, { childList: true, subtree: true });
+    document.addEventListener('DOMContentLoaded', () => { if (stop()) mo.disconnect(); }, { once: true });
+  }
+})();`;
+
 /**
  * The extension always talks to 127.0.0.1:8765, where the user's own app may be running. Chromium is
  * told to connect here instead; requests are passed on to the app under test and kept in `log`.
+ * Pass `app = null` to start listening before `App.start()` finishes, then call `pointTo(app)`.
  */
-function startLink(app) {
+function startLink(app = null) {
   const log = [];
   const answers = new Map();
   const delays = [];
   const delayTimers = new Set();
-  let target = app.port;
+  let target = app ? app.port : null;
+  let aborted = false;
+  let resolveTarget;
+  const targetReady = new Promise((r) => { resolveTarget = r; });
+  if (target !== null) resolveTarget(target);
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
@@ -59,7 +85,10 @@ function startLink(app) {
       let closed = false;
       let timer = null;
       const forward = () => {
-        if (closed) return;
+        if (closed || aborted || target === null) {
+          if (!res.writableEnded) { entry.status = -1; res.destroy(); }
+          return;
+        }
         out = http.request({
           host: '127.0.0.1', port: target, method: req.method, path: req.url,
           headers: { ...req.headers, host: `127.0.0.1:${target}` },
@@ -98,23 +127,37 @@ function startLink(app) {
         out.on('error', () => { entry.status = -1; res.destroy(); }); // app closed: same as a refused connection
         out.end(body);
       };
+      const startForward = () => {
+        if (closed || aborted) {
+          if (!res.writableEnded) { entry.status = -1; res.destroy(); }
+          return;
+        }
+        if (target === null) {
+          targetReady.then(() => forward());
+          return;
+        }
+        forward();
+      };
       res.on('close', () => {
         closed = true;
         if (timer) { clearTimeout(timer); delayTimers.delete(timer); timer = null; }
         if (out) out.destroy();
       });
       if (waitMs > 0 && delayPhase !== 'response') {
-        timer = setTimeout(() => { delayTimers.delete(timer); timer = null; forward(); }, waitMs);
+        timer = setTimeout(() => { delayTimers.delete(timer); timer = null; startForward(); }, waitMs);
         delayTimers.add(timer);
       } else {
-        forward();
+        startForward();
       }
     });
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
     log,
     port: server.address().port,
-    pointTo: (newApp) => { target = newApp.port; },
+    pointTo: (newApp) => {
+      target = newApp ? newApp.port : null;
+      if (target !== null) resolveTarget(target);
+    },
     /** Answers `path` here instead of passing it on, for requests that would act on the real desktop. */
     answer: (path, body) => { answers.set(path, body); },
     /** Holds the next `count` non-OPTIONS requests matching `pathPrefix` for `delayMs` before forwarding (or before replying when `phase === 'response'`). */
@@ -126,6 +169,8 @@ function startLink(app) {
     requests: (path, since = 0) => log.slice(since).filter((e) => e.path.split('?')[0] === path)
       .map((e) => { try { return { ...e, body: JSON.parse(e.body) }; } catch { return e; } }),
     close: () => {
+      aborted = true;
+      resolveTarget(null);
       for (const t of delayTimers) clearTimeout(t);
       delayTimers.clear();
       server.closeAllConnections();
@@ -146,45 +191,45 @@ export class World {
    * @param {'auto'|'full'} [o.frames] 'full' decodes full game frames via ffmpeg from the start
    * @param {boolean} [o.reducedMotion] false lets the page play normal CSS animations (default true)
    * @param {boolean} [o.fresh]      true runs with no cached indices/tiles/overlays and default config
+   * @param {boolean} [o.browser]    false skips launching Chromium & the extension link (No-Browser mode)
    */
-  static async start({ session, config, mapId = 2, url, account = {}, lang = 'vi', env, offline = false, frames = 'auto', reducedMotion = true, fresh = false, extDir = join(ROOT, 'extension') }) {
+  static async start({ session, config, mapId = 2, url, account = {}, lang = 'vi', env, offline = false, frames = 'auto', reducedMotion = true, fresh = false, browser = true, extDir = join(ROOT, 'extension') }) {
     const w = new World();
     w.offline = Boolean(offline);
     try {
-      w.app = await App.start({ session, config, env, frames, fresh });
-      w.link = await startLink(w.app);
-      w.chrome = await launchChromium({
-        extDir, lang, reducedMotion,
-        extraArgs: [`--host-resolver-rules=MAP 127.0.0.1:8765 127.0.0.1:${w.link.port}${offline ? ',MAP * ~NOTFOUND' : ''}`],
+      if (!browser) {
+        w.app = await App.start({ session, config, env, frames, fresh });
+        w.link = null;
+        w.chrome = null;
+        w.page = null;
+        return w;
+      }
+      w.link = await startLink(null);
+      const appPromise = App.start({ session, config, env, frames, fresh }).then((app) => {
+        w.app = app;
+        w.link.pointTo(app);
+        return app;
       });
-      w.page = w.chrome.page;
-      if (url !== null) {
-        if (!url) {
-          // HoYoLAB mounts a 0x0 opacity:0 .reflow-hacker div with an infinite CSS animation that
-          // drives 165 Hz Blink Layerize (~1 full CPU core per world) without drawing anything.
-          await w.page.send('Page.addScriptToEvaluateOnNewDocument', {
-            source: `(() => {
-              if (location.host !== 'act.hoyolab.com') return;
-              const stop = () => {
-                if (!document.head) return false;
-                if (!document.getElementById('__gh_player_no_reflow')) {
-                  const s = document.createElement('style');
-                  s.id = '__gh_player_no_reflow';
-                  s.textContent = '.reflow-hacker{animation:none!important}';
-                  document.head.appendChild(s);
-                }
-                return true;
-              };
-              if (!stop()) {
-                const mo = new MutationObserver(() => { if (stop()) mo.disconnect(); });
-                mo.observe(document, { childList: true, subtree: true });
-                document.addEventListener('DOMContentLoaded', () => { if (stop()) mo.disconnect(); }, { once: true });
-              }
-            })();`,
-          });
+      const chromePromise = (async () => {
+        const chrome = await launchChromium({
+          extDir, lang, reducedMotion,
+          extraArgs: [`--host-resolver-rules=MAP 127.0.0.1:8765 127.0.0.1:${w.link.port}${offline ? ',MAP * ~NOTFOUND' : ''}`],
+        });
+        w.chrome = chrome;
+        w.page = chrome.page;
+        if (url !== null) {
+          if (!url) {
+            await w.page.send('Page.addScriptToEvaluateOnNewDocument', { source: NO_REFLOW_SCRIPT });
+          }
+          if (account && !url) w.account = await installFakeAccount(w.page, account);
+          await w.page.send('Page.navigate', { url: url || MAP_URL(mapId, lang === 'vi' ? 'vi-vn' : 'en-us') });
         }
-        if (account && !url) w.account = await installFakeAccount(w.page, account);
-        await w.page.send('Page.navigate', { url: url || MAP_URL(mapId, lang === 'vi' ? 'vi-vn' : 'en-us') });
+        return chrome;
+      })();
+      const [appRes, chromeRes] = await Promise.allSettled([appPromise, chromePromise]);
+      if (appRes.status === 'rejected') throw appRes.reason;
+      if (chromeRes.status === 'rejected') throw chromeRes.reason;
+      if (url !== null) {
         if (!url) await w.mapReady();
         else await w.chrome.boostPriority();
       }
@@ -251,6 +296,46 @@ export class World {
       const shot = await this.page.send('Page.captureScreenshot', { format: 'png' }).catch(() => null);
       if (shot) await writeFile(join(dir, `${name}_web.png`), Buffer.from(shot.data, 'base64'));
     }
+  }
+
+  /** Closes only the browser while keeping `this.app` and `this.link` alive. */
+  async closeBrowser() {
+    if (this.page && this.link) {
+      const before = this.link.log.length;
+      await this.page.send('Page.close').catch(() => {});
+      await waitUntil(
+        () => this.link && this.link.requests('/tab_visibility', before).length > 0,
+        500,
+        25,
+      );
+    }
+    if (this.chrome) {
+      await this.chrome.close();
+      this.chrome = null;
+    }
+    this.page = null;
+    this.account = null;
+  }
+
+  /** Opens (or reopens) Chromium wired to `this.link` and navigates to the map page. */
+  async openBrowser({ mapId = 2, url, account = {}, lang = 'vi', reducedMotion = true, extDir = join(ROOT, 'extension') } = {}) {
+    if (this.chrome) await this.closeBrowser();
+    if (!this.link) this.link = await startLink(this.app);
+    this.chrome = await launchChromium({
+      extDir, lang, reducedMotion,
+      extraArgs: [`--host-resolver-rules=MAP 127.0.0.1:8765 127.0.0.1:${this.link.port}${this.offline ? ',MAP * ~NOTFOUND' : ''}`],
+    });
+    this.page = this.chrome.page;
+    if (url !== null) {
+      if (!url) {
+        await this.page.send('Page.addScriptToEvaluateOnNewDocument', { source: NO_REFLOW_SCRIPT });
+      }
+      if (account && !url) this.account = await installFakeAccount(this.page, account);
+      await this.page.send('Page.navigate', { url: url || MAP_URL(mapId, lang === 'vi' ? 'vi-vn' : 'en-us') });
+      if (!url) await this.mapReady();
+      else await this.chrome.boostPriority();
+    }
+    return this.page;
   }
 
   async close(opts) {

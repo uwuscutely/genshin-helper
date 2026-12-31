@@ -6,6 +6,7 @@
     const host = String(loc.hostname || '').toLowerCase();
     const path = String(loc.pathname || '');
     if (host === 'hoyolab.com' || host.endsWith('.hoyolab.com')) return path.includes('/interactive-map/');
+    if (host === 'act.mihoyo.com') return path.startsWith('/ys/app/interactive-map/');
     if (host === 'v3.yuanshen.site' || host === 'yuanshen.site') return true;
     if (host === 'mapgenie.io') return loc.origin === 'https://mapgenie.io' &&
       ['/genshin-impact/maps/teyvat', '/genshin-impact/maps/teyvat/'].includes(path);
@@ -163,6 +164,7 @@
     '/report_state': Object.freeze(['POST']),
     '/nearby_pins': Object.freeze(['POST']),
     '/lan_pins': Object.freeze(['POST']),
+    '/local_sync': Object.freeze(['GET', 'POST']),
     '/nav_command': Object.freeze(['POST']),
     '/plan_tsp_route': Object.freeze(['POST']),
     '/cross_map_export': Object.freeze(['POST']),
@@ -191,6 +193,14 @@
     'parse_share_url'
   ]);
 
+  const MAP_TAB_ALLOWED_LOCAL_SYNC_ACTIONS = new Set([
+    'ingest_snapshot',
+    'claim_flush_batch',
+    'ack_flush_batch',
+    'adopt_offline_ops',
+    'discard_offline_ops'
+  ]);
+
   function inferRouteActionFromPayload(body, normMethod) {
     if (normMethod === 'GET') return 'status';
     if (!body || typeof body !== 'object' || Array.isArray(body)) return 'status';
@@ -209,6 +219,11 @@
     if (path === '/route' && normMethod === 'POST') {
       const action = inferRouteActionFromPayload(body, normMethod);
       if (!MAP_TAB_ALLOWED_ROUTE_ACTIONS.has(action)) return false;
+    }
+    if (path === '/local_sync' && normMethod === 'POST') {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+      const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+      if (!MAP_TAB_ALLOWED_LOCAL_SYNC_ACTIONS.has(action)) return false;
     }
     return true;
   }

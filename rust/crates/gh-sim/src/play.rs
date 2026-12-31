@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread,
-    SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    NORMAL_PRIORITY_CLASS, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos,
@@ -65,7 +65,6 @@ const VK_LBUTTON: i32 = 0x01;
 const LATE_FRAME_THRESHOLD_MS: u64 = 150;
 const LATE_EVENT_STEP_MS: u64 = 50;
 const CHAT_BUILD_MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
-const FFMPEG_LARGE_VIDEO_BYTES: u64 = 500 * 1024 * 1024;
 const FFMPEG_PREFILL_FULL_MAX: usize = 48;
 const FFMPEG_PREFILL_FAST_MAX: usize = 48;
 const FFMPEG_PREFILL_NORMAL_MAX: usize = 32;
@@ -948,14 +947,11 @@ impl Recording {
     fn decode(&self, from: usize, count: usize) -> Result<Child, String> {
         // Half a frame early, so rounding can never skip the frame asked for.
         let start_s = ((from as f64 - 1.5) / self.fps).max(0.0);
-        let large_video = std::fs::metadata(&self.video)
-            .ok()
-            .is_some_and(|m| m.len() > FFMPEG_LARGE_VIDEO_BYTES);
-        let threads = if large_video { "6" } else { "3" };
         Command::new(&self.ffmpeg)
             // Not the app's temp home: a child left for a moment would keep that folder locked.
             .current_dir(self.ffmpeg.parent().unwrap_or(Path::new(".")))
-            .args(["-v", "error", "-threads", threads, "-ss", &format!("{start_s:.4}"), "-i"])
+            .creation_flags(NORMAL_PRIORITY_CLASS.0)
+            .args(["-v", "error", "-threads", "3", "-ss", &format!("{start_s:.4}"), "-i"])
             .arg(&self.video)
             .args(["-frames:v", &count.to_string()])
             .args(["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
@@ -1612,25 +1608,10 @@ impl Host {
         let t = &self.tray;
         let cb = match action {
             "toggle_engine" => &t.on_toggle_engine,
-            "open_map" => &t.on_open_map,
-            "toggle_mini_hud" => &t.on_toggle_mini_hud,
-            "toggle_radar" => &t.on_toggle_radar,
-            "open_diagnostics" => &t.on_open_diagnostics,
-            "open_config_dir" => &t.on_open_config_dir,
-            "launch_borderless" => &t.on_launch_borderless,
-            "open_support" => &t.on_open_support,
-            "check_update" => &t.on_check_update,
+            "open_world_map" => &t.on_open_world_map,
             "stop_session_rec" => &t.on_stop_session_rec,
             "quit" => &t.on_quit,
-            lang => {
-                let lang: &'static str = match lang {
-                    "lang:vi" => "vi",
-                    "lang:en" => "en",
-                    _ => return Err(format!("unknown tray action {action}")),
-                };
-                t.on_set_language.as_ref().ok_or("tray action not wired")?(lang);
-                return Ok(json!({}));
-            }
+            _ => return Err(format!("unknown tray action {action}")),
         };
         cb.as_ref().ok_or("tray action not wired")?();
         Ok(json!({}))
@@ -1923,6 +1904,87 @@ impl Host {
                 "text": self.read_text(text("surface").ok_or("read needs surface")?, text("lang").unwrap_or("en-US"))?
             })),
             "tray" => self.tray(text("action").ok_or("tray needs action")?),
+            "wm_click" => {
+                let lx = cmd.get("x").and_then(Value::as_f64).ok_or("wm_click needs x")? as f32;
+                let ly = cmd.get("y").and_then(Value::as_f64).ok_or("wm_click needs y")? as f32;
+                let hit = self.state.world_map.virtual_click(lx, ly);
+                Ok(json!({ "hit": hit, "state": self.state.world_map.ui_state_json() }))
+            }
+            "wm_rclick" => {
+                let lx = cmd.get("x").and_then(Value::as_f64).ok_or("wm_rclick needs x")? as f32;
+                let ly = cmd.get("y").and_then(Value::as_f64).ok_or("wm_rclick needs y")? as f32;
+                let hit = self.state.world_map.virtual_right_click(lx, ly);
+                Ok(json!({ "hit": hit, "state": self.state.world_map.ui_state_json() }))
+            }
+            "wm_dblclick" => {
+                let lx = cmd.get("x").and_then(Value::as_f64).ok_or("wm_dblclick needs x")? as f32;
+                let ly = cmd.get("y").and_then(Value::as_f64).ok_or("wm_dblclick needs y")? as f32;
+                let hit = self.state.world_map.virtual_double_click(lx, ly);
+                Ok(json!({ "hit": hit, "state": self.state.world_map.ui_state_json() }))
+            }
+            "wm_set_fg" => {
+                let fg = cmd.get("fg").and_then(Value::as_bool).unwrap_or(false);
+                self.state.world_map.set_virtual_foreground(fg);
+                Ok(self.state.world_map.ui_state_json())
+            }
+            "wm_type" => {
+                let txt = text("text").ok_or("wm_type needs text")?;
+                self.state.world_map.virtual_type(txt);
+                Ok(self.state.world_map.ui_state_json())
+            }
+            "wm_scroll" => {
+                let lx = cmd.get("x").and_then(Value::as_f64).unwrap_or(180.0) as f32;
+                let ly = cmd.get("y").and_then(Value::as_f64).unwrap_or(360.0) as f32;
+                let delta = cmd.get("delta").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                self.state.world_map.virtual_scroll(lx, ly, delta);
+                Ok(self.state.world_map.ui_state_json())
+            }
+            "wm_drag" => {
+                let x0 = cmd.get("x0").and_then(Value::as_f64).ok_or("wm_drag needs x0")? as f32;
+                let y0 = cmd.get("y0").and_then(Value::as_f64).ok_or("wm_drag needs y0")? as f32;
+                let x1 = cmd.get("x1").and_then(Value::as_f64).ok_or("wm_drag needs x1")? as f32;
+                let y1 = cmd.get("y1").and_then(Value::as_f64).ok_or("wm_drag needs y1")? as f32;
+                self.state.world_map.virtual_drag(x0, y0, x1, y1);
+                Ok(self.state.world_map.ui_state_json())
+            }
+            "wm_zoom" => {
+                let lx = cmd.get("x").and_then(Value::as_f64).unwrap_or(560.0) as f32;
+                let ly = cmd.get("y").and_then(Value::as_f64).unwrap_or(370.0) as f32;
+                let delta = cmd.get("delta").and_then(Value::as_f64).unwrap_or(0.35);
+                self.state.world_map.virtual_zoom(lx, ly, delta);
+                Ok(self.state.world_map.ui_state_json())
+            }
+            "wm_key" => {
+                let key = text("key").ok_or("wm_key needs key")?;
+                self.state.world_map.virtual_key(key);
+                Ok(self.state.world_map.ui_state_json())
+            }
+            "wm_close" => {
+                self.state.close_world_map();
+                Ok(self.state.world_map.ui_state_json())
+            }
+            "wm_state" => {
+                let hits: Vec<Value> = self
+                    .state
+                    .world_map
+                    .hits_snapshot()
+                    .into_iter()
+                    .map(|h| {
+                        json!({
+                            "x": h.rect.x,
+                            "y": h.rect.y,
+                            "w": h.rect.w,
+                            "h": h.rect.h,
+                            "target": format!("{:?}", h.target),
+                        })
+                    })
+                    .collect();
+                let mut st = self.state.world_map.ui_state_json();
+                if let Some(obj) = st.as_object_mut() {
+                    obj.insert("hits".to_owned(), Value::Array(hits));
+                }
+                Ok(st)
+            }
             "quit" => {
                 let _ = self.state.stop_tx.send(true);
                 Ok(json!({}))
@@ -1938,6 +2000,7 @@ fn short_name(class_name: &str) -> &'static str {
         "GenshinHelperNavMiniHud" => "nav_hud",
         "GenshinHelperHudToast" => "toast",
         "GenshinHelperRadarMap" => "radar",
+        "GenshinHelperWorldMap" => "world_map",
         "GHMMapGuide" => "mmap_guide",
         _ => "other",
     }

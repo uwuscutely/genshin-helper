@@ -126,6 +126,9 @@ impl WindowFinder {
     pub fn cursor_screen_pos() -> Option<(i32, i32)> {
         with_x11(|x| x.cursor())
     }
+    pub fn foreground_window() -> isize {
+        active_window().map_or(0, |id| id as isize)
+    }
     pub fn is_window_foreground(hwnd: isize) -> bool {
         window_id(hwnd).is_some_and(|id| {
             active_window() == Some(id)
@@ -248,6 +251,10 @@ impl ScreenCapturer {
     pub fn window_capture_status(&self) -> String {
         "x11".to_owned()
     }
+    pub fn wgc_window_status_gen(&self) -> u64 {
+        0
+    }
+    pub fn release_large_buffers(&self, _min_pixels: usize) {}
     pub fn release_window_capture(&self) {}
     pub fn release_idle_captures(&self) {}
     pub fn session_count(&self) -> usize {

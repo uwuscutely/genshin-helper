@@ -25,9 +25,6 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_MENU, VK_RBUTTON,
 };
@@ -70,8 +67,8 @@ pub const TIMER_ID_ALT_INTERACT: usize = 107;
 pub const ALT_INTERACT_POLL_MS: u32 = 12;
 pub const WM_APP_HOST_HOVER_CFG: u32 = WM_APP + 0x7E;
 pub(crate) const WM_APP_HOST_CLOSE: u32 = WM_APP + 0x7F; // 0x807F, reserved away from 0x8001..=0x8015
-pub const HOVER_FADE_IDLE_TICK_MS: u32 = 25;
-pub const HOVER_FADE_ANIM_TICK_MS: u32 = 12;
+pub const HOVER_FADE_IDLE_TICK_MS: u32 = 80;
+pub const HOVER_FADE_ANIM_TICK_MS: u32 = 16;
 pub const HOVER_FADE_TICK_MS: u32 = HOVER_FADE_IDLE_TICK_MS;
 pub const HOVER_FADE_STEP_ALPHA: u8 = 32;
 pub const HOVER_FADE_OUT_TAU_S: f32 = 0.045;
@@ -1465,6 +1462,10 @@ impl<'a> LayeredWindowCtx<'a> {
         if LayeredDibSurface::present_snapshot(snap, self.hwnd, dst_pos, eff_alpha, show_topmost) {
             self.inner.last_applied_alpha.set(eff_alpha);
             self.inner.visible.set(true);
+            if show_topmost {
+                self.inner.apply_wda(self.hwnd);
+                self.inner.arm_wda_timer(self.hwnd);
+            }
             self.inner.sync_hover_timer(self.hwnd);
             self.inner.sync_alt_interact_timer(self.hwnd);
             self.sync_shared_flags();
@@ -1513,6 +1514,7 @@ impl<'a> LayeredWindowCtx<'a> {
     pub fn hide(&mut self) {
         hide_window(self.hwnd);
         self.inner.visible.set(false);
+        self.inner.kill_wda_timer(self.hwnd);
         self.inner.sync_hover_timer(self.hwnd);
         self.inner.sync_alt_interact_timer(self.hwnd);
         self.sync_shared_flags();
@@ -1525,6 +1527,7 @@ impl<'a> LayeredWindowCtx<'a> {
             surf.release();
         }
         self.inner.visible.set(false);
+        self.inner.kill_wda_timer(self.hwnd);
         self.inner.sync_hover_timer(self.hwnd);
         self.inner.sync_alt_interact_timer(self.hwnd);
         self.sync_shared_flags();
@@ -1850,6 +1853,38 @@ impl WindowInner {
                 }
             }
         }
+    }
+
+    fn arm_wda_timer(&self, hwnd: HWND) {
+        if !self.shared.config.enable_wda
+            || self.shared.config.wda_refresh_ms == 0
+            || self.wda_timer_active.get()
+            || self.destroyed.get()
+            || self.shared.closed_atomic.load(Ordering::Acquire)
+            || hwnd.0.is_null()
+        {
+            return;
+        }
+        // SAFETY: `hwnd` is a valid window owned by this UI thread.
+        unsafe {
+            let _ = SetTimer(
+                Some(hwnd),
+                TIMER_ID_WDA_REFRESH,
+                self.shared.config.wda_refresh_ms,
+                None,
+            );
+        }
+        self.wda_timer_active.set(true);
+    }
+
+    fn kill_wda_timer(&self, hwnd: HWND) {
+        if self.wda_timer_active.get() && !hwnd.0.is_null() {
+            // SAFETY: Valid HWND on owning UI thread.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_WDA_REFRESH);
+            }
+        }
+        self.wda_timer_active.set(false);
     }
 
     fn apply_wda(&self, hwnd: HWND) {
@@ -2488,14 +2523,7 @@ impl LayeredWindowHost {
             let thread_name = self.shared.config.thread_name.to_owned();
             let handle = thread::Builder::new()
                 .name(thread_name)
-                .spawn(move || {
-                    // A few ms of drawing at a time that must not wait while a game uses every core.
-                    // SAFETY: Pseudo-handle of the current thread.
-                    unsafe {
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-                    }
-                    Self::ui_thread_main(shared, make_handler)
-                })
+                .spawn(move || Self::ui_thread_main(shared, make_handler))
                 .ok()?;
             *thread_guard = Some(handle);
         }

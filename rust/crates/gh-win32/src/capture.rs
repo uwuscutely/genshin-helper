@@ -711,15 +711,16 @@ impl WindowFinder {
         Some((pt.x, pt.y))
     }
 
-    pub fn is_window_foreground(hwnd: isize) -> bool {
+    pub fn foreground_window() -> isize {
         if let Some(desk) = crate::virtual_desktop::active() {
-            return desk.foreground() == hwnd;
+            return desk.foreground();
         }
-        let Some(target) = to_hwnd(hwnd) else {
-            return false;
-        };
-        // SAFETY: Comparing foreground HWND against `target`.
-        unsafe { GetForegroundWindow() == target }
+        // SAFETY: Querying current Win32 foreground window handle.
+        unsafe { GetForegroundWindow().0 as isize }
+    }
+
+    pub fn is_window_foreground(hwnd: isize) -> bool {
+        hwnd != 0 && Self::foreground_window() == hwnd
     }
 
     /// Returns true if the current foreground window is the game window or one of our own overlays.
@@ -1136,6 +1137,8 @@ impl WindowFinder {
             }
             if fg_tid != 0
                 && target_tid != 0
+                && fg_tid != cur_tid
+                && target_tid != cur_tid
                 && fg_tid != target_tid
                 && AttachThreadInput(fg_tid, target_tid, true).as_bool()
             {
@@ -1221,6 +1224,35 @@ impl GdiSession {
         // SAFETY: `evict_slot.dib` is no longer selected into `memdc`.
         unsafe {
             let _ = DeleteObject(HGDIOBJ(evict_slot.dib.0));
+        }
+    }
+
+    fn release_large_slots(&mut self, min_pixels: usize) {
+        if self.closed {
+            return;
+        }
+        let mut i = 0;
+        while i < self.slots.len() {
+            let (w, h) = self.slots[i].0;
+            let pixels = (w.max(0) as usize).saturating_mul(h.max(0) as usize);
+            if pixels > min_pixels {
+                let (evict_key, evict_slot) = self.slots.remove(i);
+                if self.active_size == Some(evict_key) {
+                    if let Some(default_bmp) = self.default_bitmap {
+                        // SAFETY: Deselect DIB from `memdc` BEFORE `DeleteObject`.
+                        unsafe {
+                            SelectObject(self.memdc, default_bmp);
+                        }
+                    }
+                    self.active_size = None;
+                }
+                // SAFETY: `evict_slot.dib` is no longer selected into `memdc`.
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(evict_slot.dib.0));
+                }
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -1599,6 +1631,11 @@ impl ScreenCapturer {
         Some(arc)
     }
 
+    fn invalidate_wgc_readback_caches(&self) {
+        self.wgc_hdr.invalidate_readback_cache();
+        self.wgc_window.invalidate_readback_cache();
+    }
+
     fn capture_with_recovery_into(
         &self,
         left: i32,
@@ -1616,6 +1653,7 @@ impl ScreenCapturer {
                 .wgc_hdr
                 .try_capture_hdr_region_into(left, top, width, height, bgra, dst)
         {
+            self.wgc_window.invalidate_readback_cache();
             return true;
         }
         let tid = std::thread::current().id();
@@ -1636,7 +1674,10 @@ impl ScreenCapturer {
                 }
             });
             match fast_res {
-                Some(Ok(true)) => return true,
+                Some(Ok(true)) => {
+                    self.invalidate_wgc_readback_caches();
+                    return true;
+                }
                 Some(Ok(false)) => arc,
                 _ => {
                     let Some(fresh) = self.get_or_create_session(tid) else {
@@ -1653,6 +1694,7 @@ impl ScreenCapturer {
                         Err(_) => false,
                     };
                     if ok {
+                        self.invalidate_wgc_readback_caches();
                         return true;
                     }
                     fresh
@@ -1673,6 +1715,7 @@ impl ScreenCapturer {
                 Err(_) => false,
             };
             if ok {
+                self.invalidate_wgc_readback_caches();
                 return true;
             }
             fresh
@@ -1835,9 +1878,13 @@ impl ScreenCapturer {
         height: i32,
         dst: &mut FrameBuf,
     ) -> WgcWindowCaptureOutcome {
-        self.wgc_window.try_capture_window_client_outcome_into(
+        let out = self.wgc_window.try_capture_window_client_outcome_into(
             hwnd, left, top, width, height, false, dst,
-        )
+        );
+        if !matches!(out, WgcWindowCaptureOutcome::WarmingUp) {
+            self.wgc_hdr.invalidate_readback_cache();
+        }
+        out
     }
 
     /// Convenience wrapper returning `Some(frame)` only when an overlay-free WGC window frame is ready.
@@ -1858,10 +1905,32 @@ impl ScreenCapturer {
         self.wgc_window.status_summary()
     }
 
+    /// Lock-free generation counter bumped whenever [`Self::window_capture_status`] changes.
+    pub fn wgc_window_status_gen(&self) -> u64 {
+        self.wgc_window.status_gen()
+    }
+
     /// Releases any active per-window WGC capture session (zero idle GPU/DWM overhead when M-Map
     /// is closed or capture-visible overlay mode is off).
     pub fn release_window_capture(&self) {
         self.wgc_window.close();
+    }
+
+    /// Evicts cached GDI DIB sections and WGC staging textures larger than `min_pixels`
+    /// (e.g. full-screen 1080p/1440p M-Map buffers once M-Map has been closed for 10s),
+    /// while keeping small minimap/HUD capture slots warm.
+    pub fn release_large_buffers(&self, min_pixels: usize) {
+        self.wgc_hdr.release_large_staging(min_pixels);
+        self.wgc_window.release_large_staging(min_pixels);
+        let sessions: Vec<Arc<Mutex<GdiSession>>> = match self.sessions.lock() {
+            Ok(map) => map.values().cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+        for sess in sessions {
+            if let Ok(mut guard) = sess.lock() {
+                guard.release_large_slots(min_pixels);
+            }
+        }
     }
 
     /// Tears down live WGC monitor/window sessions and pooled GDI DIB sections while idle/standby
@@ -2471,6 +2540,28 @@ mod tests {
         assert_eq!(
             classify_browser_window_for_provider(chrome_hl, "Chrome_WidgetWin_1", "chrome.exe", Some("kongying"), true),
             Some(BrowserMatch::Specific)
+        );
+
+        // Active provider = Miyoushe -> its own tab wins over a HoYoLAB one, and miHoYo's wiki
+        // ("...-观测枢-原神wiki") is not a map.
+        let chrome_cn = "提瓦特大地图 - 观测枢 - Google Chrome";
+        let wiki = "旅行者创作平台-观测枢-原神wiki - Google Chrome";
+        let class = "Chrome_WidgetWin_1";
+        assert_eq!(
+            classify_browser_window_for_provider(chrome_cn, class, "chrome.exe", Some("miyoushe"), true),
+            Some(BrowserMatch::PreferredProvider)
+        );
+        assert_eq!(
+            classify_browser_window_for_provider(chrome_hl, class, "chrome.exe", Some("miyoushe"), true),
+            Some(BrowserMatch::Specific)
+        );
+        assert_eq!(
+            classify_browser_window_for_provider(chrome_cn, class, "chrome.exe", Some("hoyolab"), true),
+            Some(BrowserMatch::Specific)
+        );
+        assert_eq!(
+            classify_browser_window_for_provider(wiki, class, "chrome.exe", Some("miyoushe"), true),
+            None
         );
 
         // Active provider = HoYoLAB -> Chrome gets PreferredProvider

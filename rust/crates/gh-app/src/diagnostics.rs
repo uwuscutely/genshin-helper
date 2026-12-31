@@ -7,7 +7,8 @@ use crate::log_buffer::LogRingBuffer;
 use gh_core::atomic_io::{
     AtomicTempFile, DEFAULT_REPLACE_RETRIES, DEFAULT_REPLACE_RETRY_DELAY,
     create_dir_all_no_reparse, ensure_no_reparse_in_path, is_reparse_or_symlink,
-    open_file_no_follow_read, write_bytes_atomic, write_json_atomic, write_str_atomic,
+    open_file_no_follow_read, read_to_string_no_follow_bounded, write_bytes_atomic,
+    write_json_atomic, write_str_atomic,
 };
 use gh_core::config::AppConfig;
 use gh_core::frame::{FrameBuf, PixelFormat, RectI32};
@@ -139,6 +140,7 @@ fn is_allowed_diagnostic_entry(rel_name: &str) -> bool {
         rel_name,
         "01_game.png"
             | "02_browser.png"
+            | "02_native_ui.png"
             | "03_report.json"
             | "04_cv_annotated.png"
             | "05_user_note.txt"
@@ -163,7 +165,7 @@ pub fn record_session_start(cache_dir: &Path) -> Option<Value> {
         return None;
     }
     let now_epoch = epoch_secs_now();
-    let prev = std::fs::read_to_string(&path)
+    let prev = read_to_string_no_follow_bounded(&path, 64 * 1024)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| {
@@ -599,37 +601,41 @@ fn redact_drive_user_homes(input: &str) -> String {
 
 fn redact_secret_kv(input: &str) -> String {
     // Ordered longest-first so prefixes like `cookie_token_v2` match before `cookie` / `token`.
-    const SECRET_KEYS: [&str; 32] = [
+    const SECRET_KEYS: [&str; 36] = [
+        "x-gh-firefox-token",
         "cookie_token_v2",
         "x-rpc-device_id",
         "account_id_v2",
         "authorization",
         "client_secret",
         "refresh_token",
+        "firefox_token",
         "cookie_token",
         "access_token",
         "account_id",
         "session_id",
         "set-cookie",
+        "diag_token",
         "ltoken_v2",
         "sessionid",
-        "ltuid_v2",
-        "ltmid_v2",
         "stoken_v2",
         "device_id",
+        "lan_token",
+        "ltuid_v2",
+        "ltmid_v2",
         "password",
         "id_token",
-        "lan_token",
         "gh_token",
         "lan_pin",
         "api_key",
+        "authkey",
         "ltoken",
-        "ltuid",
         "stoken",
         "apikey",
         "cookie",
         "passwd",
         "secret",
+        "ltuid",
         "token",
         "pin",
     ];
@@ -1168,6 +1174,10 @@ fn is_sensitive_json_key(key: &str) -> bool {
             | "lan_pin"
             | "lan_token"
             | "gh_token"
+            | "x-gh-firefox-token"
+            | "firefox_token"
+            | "diag_token"
+            | "authkey"
             | "device_id"
             | "x-rpc-device_id"
             | "bearer"
@@ -1441,6 +1451,8 @@ fn write_bundle_zip(bundle_dir: &Path, zip_path: &Path, folder_name: &str) -> Co
     Ok(size)
 }
 
+pub type NativeUiPngProvider = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
 pub struct DiagnosticManager {
     paths: AppPaths,
     capturer: Arc<dyn FrameCapturer>,
@@ -1453,6 +1465,7 @@ pub struct DiagnosticManager {
     log_buffer: Option<LogRingBuffer>,
     minimap_ring: Option<MinimapPreLostRingBuffer>,
     event_ring: Option<RuntimeEventRing>,
+    native_ui_png_provider: Mutex<Option<NativeUiPngProvider>>,
     fonts: Mutex<Option<HudFonts>>,
 }
 
@@ -1478,6 +1491,7 @@ impl DiagnosticManager {
             log_buffer: None,
             minimap_ring: None,
             event_ring: None,
+            native_ui_png_provider: Mutex::new(None),
             fonts: Mutex::new(None),
         }
     }
@@ -1504,6 +1518,13 @@ impl DiagnosticManager {
 
     pub fn set_locator(&self, locator: Option<Arc<MapLocator>>) {
         *self.locator.write().unwrap_or_else(|e| e.into_inner()) = locator;
+    }
+
+    pub fn set_native_ui_png_provider(&self, provider: Option<NativeUiPngProvider>) {
+        *self
+            .native_ui_png_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = provider;
     }
 
     pub fn diagnostics_root(&self) -> &Path {
@@ -1946,6 +1967,28 @@ impl DiagnosticManager {
             });
         }
 
+        // Save 02_native_ui.png when the unified pure-Rust Native World Map window is open (No-Browser mode).
+        let mut native_ui_written = false;
+        let mut native_ui_capture_meta = json!({"included": false});
+        if let Some(provider) = self
+            .native_ui_png_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            && let Some(png_bytes) = provider()
+            && png_bytes.len() <= MAX_BROWSER_PNG_BYTES
+            && let Some((nw, nh)) = parse_png_dimensions(&png_bytes)
+            && write_bytes_atomic(&bundle_dir.join("02_native_ui.png"), &png_bytes).is_ok()
+        {
+            native_ui_written = true;
+            native_ui_capture_meta = json!({
+                "included": true,
+                "source": "native_world_map",
+                "width": nw,
+                "height": nh,
+            });
+        }
+
         // Step 3: Run CV localization on UNREDACTED game_frame
         let cv_telemetry: Value = if let Some(gf) = game_frame {
             let loc_opt = self.locator.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2100,6 +2143,9 @@ impl DiagnosticManager {
             "process_resources": env_h.get("process_resources").cloned().unwrap_or(Value::Null),
             "tracking_perf": env_h.get("tracking_perf").cloned().unwrap_or(Value::Null),
             "provider_and_overlays": env_h.get("provider_and_overlays").cloned().unwrap_or(Value::Null),
+            "local_pin_store": env_h.get("local_pin_store").cloned().unwrap_or_else(|| json!({})),
+            "sync_journal": env_h.get("sync_journal").cloned().unwrap_or_else(|| json!({})),
+            "native_ui_perf": env_h.get("native_ui_perf").cloned().unwrap_or_else(|| json!({})),
             "previous_session": env_h.get("previous_session").cloned().unwrap_or(Value::Null),
             "contended_locks": env_h.get("contended_locks").cloned().unwrap_or_else(|| json!([])),
             "runtime_timeline": runtime_timeline,
@@ -2150,6 +2196,10 @@ impl DiagnosticManager {
             },
         });
         if let Some(m) = config_report.as_object_mut() {
+            m.insert(
+                "hotkey_world_map_toggle".to_owned(),
+                Value::String(cfg_snap.hotkey_world_map_toggle),
+            );
             m.insert("audio_cues".to_owned(), cfg_snap.audio_cues.to_json_value());
             m.insert("nav_hud_scale".to_owned(), json!(cfg_snap.nav_hud_scale));
             m.insert(
@@ -2179,7 +2229,7 @@ impl DiagnosticManager {
         });
 
         let mut report_data = json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "timestamp": iso_ts,
             "trigger_source": trigger_clean,
             "category": category_clean,
@@ -2189,6 +2239,7 @@ impl DiagnosticManager {
             "game_env": game_env,
             "display": display_topo,
             "browser_capture": browser_capture_meta,
+            "native_ui_capture": native_ui_capture_meta,
             "browser_state_from_web": browser_state,
             "extension_info": extension_info.unwrap_or_else(|| json!({})),
             "cv_telemetry": cv_telemetry,
@@ -2207,6 +2258,9 @@ impl DiagnosticManager {
         }
         if browser_written {
             files_list.push("02_browser.png".to_owned());
+        }
+        if native_ui_written {
+            files_list.push("02_native_ui.png".to_owned());
         }
         if report_written {
             files_list.push("03_report.json".to_owned());
@@ -2367,7 +2421,7 @@ impl DiagnosticManager {
         let report_path = bundle_dir.join("03_report.json");
         if !is_symlink_path(&report_path)
             && report_path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&report_path)
+            && let Ok(raw) = read_to_string_no_follow_bounded(&report_path, MAX_ZIP_ENTRY_BYTES)
             && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw)
         {
             let (_, iso_ts) = local_timestamp_compact_and_iso();
@@ -2420,7 +2474,7 @@ impl DiagnosticManager {
         let report_path = bundle_dir.join("03_report.json");
         if !is_symlink_path(&report_path)
             && report_path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&report_path)
+            && let Ok(raw) = read_to_string_no_follow_bounded(&report_path, MAX_ZIP_ENTRY_BYTES)
             && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw)
         {
             obj.insert(
@@ -2873,7 +2927,7 @@ mod tests {
 
         let report_raw = std::fs::read_to_string(bdir.join("03_report.json")).unwrap();
         let report: Value = serde_json::from_str(&report_raw).unwrap();
-        assert_eq!(report["schema_version"], json!(2));
+        assert_eq!(report["schema_version"], json!(3));
         assert!(report["system"].get("executable").is_none());
         assert_eq!(report["system"]["exe_name"], json!("GenshinHelper.exe"));
         assert!(report["display"]["monitor_count"].as_u64().unwrap_or(0) >= 1);
@@ -2922,6 +2976,58 @@ mod tests {
         assert_eq!(upd["ok"], Value::Bool(true));
         let note_txt = std::fs::read_to_string(bdir.join("05_user_note.txt")).unwrap();
         assert_eq!(note_txt.trim(), "Cập nhật tiếng Việt mới");
+
+        // Verify 02_native_ui.png written & archived when native_ui_png_provider returns a PNG,
+        // and omitted when provider returns None.
+        let test_png_1x1: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x60, 0x60, 0x60, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0xA5, 0xF6,
+            0x45, 0x40, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        mgr.set_native_ui_png_provider(Some(Arc::new(move || Some(test_png_1x1.clone()))));
+        let res_ui = mgr
+            .capture_and_create_bundle_with_zip(
+                Some(RectI32 { x: 0, y: 0, width: 1280, height: 720 }),
+                None,
+                "world_map",
+                "native ui check",
+                true,
+                None,
+                "no_browser_ui",
+                None,
+                None,
+                true,
+            )
+            .expect("capture with native ui");
+        let ui_folder = res_ui["folder_name"].as_str().unwrap();
+        let ui_dir = mgr.diagnostics_root().join(ui_folder);
+        assert!(ui_dir.join("02_native_ui.png").is_file());
+        let ui_rep: Value = serde_json::from_str(&std::fs::read_to_string(ui_dir.join("03_report.json")).unwrap()).unwrap();
+        assert_eq!(ui_rep["native_ui_capture"]["included"], Value::Bool(true));
+        assert_eq!(ui_rep["native_ui_capture"]["source"], json!("native_world_map"));
+        let zfile = std::fs::File::open(mgr.diagnostics_root().join(format!("{ui_folder}.zip"))).unwrap();
+        let mut zarch = zip::ZipArchive::new(zfile).unwrap();
+        assert!(zarch.by_name(&format!("{ui_folder}/02_native_ui.png")).is_ok());
+
+        mgr.set_native_ui_png_provider(Some(Arc::new(|| None)));
+        let res_no_ui = mgr
+            .capture_and_create_bundle_with_zip(
+                Some(RectI32 { x: 0, y: 0, width: 1280, height: 720 }),
+                None,
+                "world_map",
+                "closed ui check",
+                true,
+                None,
+                "no_browser_ui",
+                None,
+                None,
+                false,
+            )
+            .expect("capture without native ui");
+        let no_ui_folder = res_no_ui["folder_name"].as_str().unwrap();
+        assert!(!mgr.diagnostics_root().join(no_ui_folder).join("02_native_ui.png").exists());
 
         // Attach browser PNG -> updates 02_browser.png, 03_report.json, and .zip
         let fake_png = make_minimal_png_bytes(1920, 1080);
@@ -3024,6 +3130,7 @@ mod tests {
             "hotkey_route_stop",
             "hotkey_nav_detour",
             "hotkey_nav_floor",
+            "hotkey_world_map_toggle",
         ] {
             assert!(
                 cfg_rep.get(key).is_some(),
@@ -3383,5 +3490,29 @@ mod tests {
         assert!(has_gold_overlay, "expected gold target circle/crosshair overlay");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_pii_and_json_redact_authkey_and_firefox_diag_tokens() {
+        let raw_line = "GET /status?authkey=SuperSecretAuthKey999&firefox_token=ff_tok_abc123&diag_token=dt_xyz789 x-gh-firefox-token: header_secret_42";
+        let scrubbed = sanitize_pii(raw_line);
+        assert!(!scrubbed.contains("SuperSecretAuthKey999"), "authkey leaked: {scrubbed}");
+        assert!(!scrubbed.contains("ff_tok_abc123"), "firefox_token leaked: {scrubbed}");
+        assert!(!scrubbed.contains("dt_xyz789"), "diag_token leaked: {scrubbed}");
+        assert!(!scrubbed.contains("header_secret_42"), "x-gh-firefox-token leaked: {scrubbed}");
+
+        let mut obj = json!({
+            "authkey": "secret-authkey-val",
+            "firefox_token": "secret-ff-val",
+            "X-GH-Firefox-Token": "secret-hdr-val",
+            "diag_token": "secret-diag-val",
+            "safe_field": "ok"
+        });
+        sanitize_json_value(&mut obj);
+        assert_eq!(obj["authkey"], json!("<REDACTED>"));
+        assert_eq!(obj["firefox_token"], json!("<REDACTED>"));
+        assert_eq!(obj["X-GH-Firefox-Token"], json!("<REDACTED>"));
+        assert_eq!(obj["diag_token"], json!("<REDACTED>"));
+        assert_eq!(obj["safe_field"], json!("ok"));
     }
 }

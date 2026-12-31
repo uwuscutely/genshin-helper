@@ -819,10 +819,11 @@ fn strip_lang_from_query(query: &str) -> String {
 
 /// Removes HoYoLAB's forced `&lang=zh-cn` override from recommend-path share URLs so opening a
 /// community link never switches the user's interactive map UI language.
+/// Returns empty string for any URL outside exact `https://act.hoyolab.com/`.
 fn sanitize_hoyolab_route_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if !trimmed.starts_with("https://act.hoyolab.com/") {
-        return trimmed.to_owned();
+    if !gh_core::route_doc::is_strict_hoyolab_web_url(trimmed) {
+        return String::new();
     }
     let (before_hash, hash_part) = match trimmed.split_once('#') {
         Some((b, f)) => (b, Some(f)),
@@ -1035,17 +1036,10 @@ fn safe_cache_path(cache_dir: &Path, filename: &str) -> CoreResult<PathBuf> {
 fn read_disk_cache(cache_dir: &Path, filename: &str, ttl_secs: u64) -> Option<Value> {
     let path = cache_dir.join(CACHE_SUBDIR).join(filename);
     let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
         return None;
     }
-    let file = open_file_no_follow_read(&path).ok()?;
-    let mut buf = Vec::new();
-    file.take((MAX_DISK_CACHE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() > MAX_DISK_CACHE_BYTES {
-        return None;
-    }
+    let buf = read_bytes_no_follow_bounded(&path, MAX_DISK_CACHE_BYTES).ok()?;
     let env: DiskCacheEnvelope = serde_json::from_slice(&buf).ok()?;
     if now_secs().saturating_sub(env.cached_at_secs) >= ttl_secs {
         return None;
@@ -1123,7 +1117,7 @@ fn is_download_cached(cache_dir: &Path, source: &str, pack_id: &str, map_id: i32
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
         return false;
     }
     if let Ok(mut file) = open_file_no_follow_read(&path) {
@@ -7903,5 +7897,26 @@ mod tests {
         assert!(!page3.has_more);
 
         stop_mock(&base, handle);
+    }
+
+    #[test]
+    fn sanitize_hoyolab_route_url_rejects_non_hoyolab_origins() {
+        assert_eq!(
+            sanitize_hoyolab_route_url(
+                "https://act.hoyolab.com/ys/app/interactive-map/index.html?lang=zh-cn&bbs_theme=dark#/map/2?share_id=ok_1&lang=zh-cn&share_type=path"
+            ),
+            "https://act.hoyolab.com/ys/app/interactive-map/index.html?bbs_theme=dark#/map/2?share_id=ok_1&share_type=path"
+        );
+        for bad in [
+            "http://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id=1",
+            "https://evil.com@act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id=1",
+            "https://act.hoyolab.com@evil.com/ys/app/interactive-map/index.html#/map/2?share_id=1",
+            "https://act.hoyolab.com:443/ys/app/interactive-map/index.html#/map/2?share_id=1",
+            "https://act.hoyolab.com:8443/ys/app/interactive-map/index.html#/map/2?share_id=1",
+            "https://act.hoyolab.com.evil.com/ys/app/interactive-map/index.html#/map/2?share_id=1",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(sanitize_hoyolab_route_url(bad), "", "must sanitize away {bad}");
+        }
     }
 }

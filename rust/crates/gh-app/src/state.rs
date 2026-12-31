@@ -11,13 +11,14 @@ use crate::mmap_guide::{
 };
 use crate::mmap_view::MMapViewEngine;
 use gh_core::atomic_io::{create_dir_all_no_reparse, ensure_no_reparse_in_path};
-use gh_core::config::{AppConfig, AudioCue, VALID_MMAP_OVERLAY_MODES};
+use gh_core::config::{AppConfig, AudioCue, VALID_GUIDE_SOURCES, VALID_MMAP_OVERLAY_MODES};
 use gh_core::frame::RectI32;
 use gh_core::gamepad::{
     GAMEPAD_ACTION_NAMES, GamepadGlyphStyle, format_gamepad_combo_display,
     safe_default_gamepad_bindings,
 };
 use gh_core::i18n::{get_language, set_language, t, t_lang};
+use gh_core::local_pins::LocalFilterState;
 use gh_core::map_bridge::PerMapAffineRegistry;
 use gh_core::multimap::MultimapDb;
 use gh_core::nav_controller::{
@@ -28,12 +29,15 @@ use gh_core::paths::AppPaths;
 use gh_core::protocol::format_hotkey_display_name;
 use gh_core::route_doc::{
     BuildRouteFromPinsOptions, PersistedRouteState, RouteDocument, RoutePinInput, RouteStopKind,
-    build_route_doc_from_pins, delete_saved_route, list_saved_routes, load_persisted_route_state,
-    load_saved_route, merge_route_documents, migrate_legacy_routes_dir,
+    SavedRouteMeta, build_route_doc_from_pins, delete_saved_route, list_saved_routes,
+    load_persisted_route_state, load_saved_route, merge_route_documents, migrate_legacy_routes_dir,
     parse_hoyolab_route_share_url, parse_route_auto, save_persisted_route_state,
     save_route_to_library,
 };
-use gh_core::traits::ConflictAdvisor;
+use gh_core::sync_journal::{
+    AccountKey, PinOpAction, SyncJournalStore, SyncProvider, validate_pin_id,
+};
+use gh_core::traits::{ConflictAdvisor, ServerCallbacks};
 use gh_core::{CoreError, CoreResult, DEFAULT_SYNC_HOST};
 use gh_cv::locator::{LocateResult, MapLocator};
 use gh_cv::map_state::{MapScreenStateMachine, MapState};
@@ -64,6 +68,7 @@ use gh_net::guide_video::{
 };
 use gh_net::hd_assets::{HoyolabHdTileProvider, UndergroundOverlayProvider};
 use gh_net::lan_companion::LanCompanionServer;
+use gh_net::local_catalog::LocalCatalogManager;
 use gh_net::pin_guide::{
     HoYoLABLabelCatalog, NextSuggestion, PinGuide, PinGuideFetcher, PinIconCache, clean_guide_text,
     hoyolab_lang_tag,
@@ -100,6 +105,7 @@ pub const REPLAY_DISPATCHABLE_HOTKEYS: &[&str] = &[
     "nav_unlock",
     "nav_detour",
     "nav_floor",
+    "world_map_toggle",
     "nav_guide",
     "nav_layout",
     "nav_toggle",
@@ -172,6 +178,7 @@ pub fn dispatch_hotkey_action(state: &Arc<AppState>, action: &str) {
         "nav_unlock" => state.handle_nav_unlock_hotkey(),
         "nav_detour" => state.handle_nav_detour_hotkey(),
         "nav_floor" => state.handle_nav_floor_hotkey(),
+        "world_map_toggle" => state.handle_world_map_toggle_hotkey(),
         "radar_toggle" => state.handle_radar_toggle_hotkey(),
         "route_prev" => state.handle_route_prev_hotkey(),
         "route_next" => state.handle_route_next_hotkey(),
@@ -365,10 +372,11 @@ impl VideoPlaybackStats {
 fn save_video_playback_stats(path: &std::path::Path, session: Value) {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut sessions: Vec<Value> = std::fs::read(path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default();
+    let mut sessions: Vec<Value> =
+        gh_core::atomic_io::read_bytes_no_follow_bounded(path, 2 * 1024 * 1024)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
     sessions.push(session);
     let excess = sessions.len().saturating_sub(30);
     sessions.drain(..excess);
@@ -691,6 +699,7 @@ pub fn get_hotkey_field(cfg: &AppConfig, action: &str) -> String {
         "nav_unlock" => cfg.hotkey_nav_unlock.clone(),
         "nav_detour" => cfg.hotkey_nav_detour.clone(),
         "nav_floor" => cfg.hotkey_nav_floor.clone(),
+        "world_map_toggle" => cfg.hotkey_world_map_toggle.clone(),
         "radar_toggle" => cfg.hotkey_radar_toggle.clone(),
         "route_prev" => cfg.hotkey_route_prev.clone(),
         "route_next" => cfg.hotkey_route_next.clone(),
@@ -717,6 +726,7 @@ pub fn set_hotkey_field(cfg: &mut AppConfig, action: &str, new_hk: &str) -> bool
         "nav_unlock" => cfg.hotkey_nav_unlock = norm,
         "nav_detour" => cfg.hotkey_nav_detour = norm,
         "nav_floor" => cfg.hotkey_nav_floor = norm,
+        "world_map_toggle" => cfg.hotkey_world_map_toggle = norm,
         "radar_toggle" => cfg.hotkey_radar_toggle = norm,
         "route_prev" => cfg.hotkey_route_prev = norm,
         "route_next" => cfg.hotkey_route_next = norm,
@@ -740,6 +750,7 @@ pub struct HotkeySuppressContext {
     game_hwnd: AtomicIsize,
     nav_hud_hwnd: AtomicIsize,
     radar_hwnd: AtomicIsize,
+    world_map_hwnd: AtomicIsize,
 }
 
 impl HotkeySuppressContext {
@@ -749,6 +760,7 @@ impl HotkeySuppressContext {
             game_hwnd: AtomicIsize::new(0),
             nav_hud_hwnd: AtomicIsize::new(0),
             radar_hwnd: AtomicIsize::new(0),
+            world_map_hwnd: AtomicIsize::new(0),
         }
     }
 
@@ -772,20 +784,26 @@ impl HotkeySuppressContext {
         self.radar_hwnd.store(hwnd.unwrap_or(0), Ordering::Release);
     }
 
+    pub fn set_world_map_hwnd(&self, hwnd: Option<isize>) {
+        self.world_map_hwnd.store(hwnd.unwrap_or(0), Ordering::Release);
+    }
+
     pub fn should_suppress(&self) -> bool {
         if !self.suppress_enabled.load(Ordering::Acquire) {
             return false;
         }
+        let fg = WindowFinder::foreground_window();
+        if fg == 0 {
+            return false;
+        }
         let game = self.game_hwnd.load(Ordering::Acquire);
-        if game != 0 && WindowFinder::is_window_foreground(game) {
-            return true;
-        }
         let hud = self.nav_hud_hwnd.load(Ordering::Acquire);
-        if hud != 0 && WindowFinder::is_window_foreground(hud) {
-            return true;
-        }
         let radar = self.radar_hwnd.load(Ordering::Acquire);
-        radar != 0 && WindowFinder::is_window_foreground(radar)
+        let wm = self.world_map_hwnd.load(Ordering::Acquire);
+        (game != 0 && fg == game)
+            || (hud != 0 && fg == hud)
+            || (radar != 0 && fg == radar)
+            || (wm != 0 && fg == wm)
     }
 }
 
@@ -886,6 +904,789 @@ pub struct LiveMapAssets {
     pub ug_provider: Arc<UndergroundOverlayProvider>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ForeignWebCategoryMeta {
+    pub name: String,
+    pub total_count: u32,
+    pub collected_count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ForeignWebMapMeta {
+    pub total_visible: u32,
+    pub marked_visible: u32,
+    #[serde(default)]
+    pub categories: Vec<ForeignWebCategoryMeta>,
+    #[serde(default)]
+    pub explicitly_empty: bool,
+}
+
+impl ForeignWebMapMeta {
+    pub fn from_pins(pins: &[RadarPin], explicitly_empty: bool) -> Self {
+        let mut by_cat: std::collections::HashMap<&str, (usize, u32, u32)> =
+            std::collections::HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        let mut marked_visible = 0u32;
+        for p in pins {
+            if p.marked {
+                marked_visible = marked_visible.saturating_add(1);
+            }
+            let cname = if p.category.trim().is_empty() {
+                "Pin"
+            } else {
+                p.category.trim()
+            };
+            if let Some(entry) = by_cat.get_mut(cname) {
+                entry.1 = entry.1.saturating_add(1);
+                if p.marked {
+                    entry.2 = entry.2.saturating_add(1);
+                }
+            } else {
+                let idx = order.len();
+                order.push(cname.to_owned());
+                by_cat.insert(cname, (idx, 1, u32::from(p.marked)));
+            }
+        }
+        let mut categories: Vec<ForeignWebCategoryMeta> = order
+            .into_iter()
+            .filter_map(|name| {
+                let &(_, tot, col) = by_cat.get(name.as_str())?;
+                Some(ForeignWebCategoryMeta {
+                    name,
+                    total_count: tot,
+                    collected_count: col,
+                })
+            })
+            .collect();
+        categories.sort_by(|a, b| {
+            b.total_count
+                .cmp(&a.total_count)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Self {
+            total_visible: pins.len().min(u32::MAX as usize) as u32,
+            marked_visible,
+            categories,
+            explicitly_empty: explicitly_empty && pins.is_empty(),
+        }
+    }
+
+    pub fn from_payload(obj: &Map<String, Value>, pins: &[RadarPin]) -> Self {
+        let mut pin_cat_counts: std::collections::HashMap<String, (u32, u32)> =
+            std::collections::HashMap::new();
+        let mut pin_marked = 0u32;
+        for p in pins {
+            if p.marked {
+                pin_marked = pin_marked.saturating_add(1);
+            }
+            let key = p.category.trim().to_owned();
+            if !key.is_empty() {
+                let e = pin_cat_counts.entry(key).or_insert((0, 0));
+                e.0 = e.0.saturating_add(1);
+                if p.marked {
+                    e.1 = e.1.saturating_add(1);
+                }
+            }
+        }
+        let mut categories: Vec<ForeignWebCategoryMeta> = Vec::new();
+        if let Some(cats) = obj.get("categories").and_then(Value::as_array) {
+            for c in cats.iter().take(256) {
+                let Some(name) = c
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let fallback = pin_cat_counts.get(name).copied().unwrap_or((0, 0));
+                let tot = json_i64(c.get("count"))
+                    .filter(|&n| n >= 0)
+                    .map(|n| n.min(i64::from(u32::MAX)) as u32)
+                    .unwrap_or(fallback.0);
+                let col = json_i64(c.get("marked_count"))
+                    .filter(|&n| n >= 0)
+                    .map(|n| n.min(i64::from(u32::MAX)) as u32)
+                    .unwrap_or(fallback.1)
+                    .min(tot);
+                categories.push(ForeignWebCategoryMeta {
+                    name: name.to_owned(),
+                    total_count: tot,
+                    collected_count: col,
+                });
+            }
+        }
+        let pins_explicitly_empty = obj
+            .get("pins")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty);
+        if categories.is_empty() && !pins.is_empty() {
+            return Self::from_pins(pins, false);
+        }
+        let cat_tot_sum: u32 = categories
+            .iter()
+            .fold(0u32, |acc, c| acc.saturating_add(c.total_count));
+        let cat_col_sum: u32 = categories
+            .iter()
+            .fold(0u32, |acc, c| acc.saturating_add(c.collected_count));
+        let total_visible = json_i64(obj.get("total_visible"))
+            .filter(|&n| n >= 0)
+            .map(|n| n.min(i64::from(u32::MAX)) as u32)
+            .unwrap_or_else(|| cat_tot_sum.max(pins.len().min(u32::MAX as usize) as u32));
+        let marked_visible = json_i64(obj.get("marked_visible"))
+            .filter(|&n| n >= 0)
+            .map(|n| n.min(i64::from(u32::MAX)) as u32)
+            .unwrap_or_else(|| cat_col_sum.max(pin_marked))
+            .min(total_visible);
+        Self {
+            total_visible,
+            marked_visible,
+            categories,
+            explicitly_empty: pins_explicitly_empty && total_visible == 0,
+        }
+    }
+}
+
+/// Tracks the active owner Web Map tab's enabled pin filters & foreign-provider metadata per `map_id`.
+/// Strictly bound to `(owner_tab_id, provider)` so background tabs, other map providers, or
+/// cross-map tabs can NEVER clobber or bleed into the active map.
+#[derive(Debug, Clone)]
+pub struct LiveWebFilterState {
+    pub owner_tab_id: Option<String>,
+    pub provider: String,
+    pub filters_by_map: std::collections::HashMap<i32, std::collections::BTreeSet<u32>>,
+    pub web_filter_hash_by_map: std::collections::HashMap<i32, u64>,
+    pub local_override_by_map: std::collections::HashMap<i32, std::collections::BTreeSet<u32>>,
+    pub foreign_meta_by_map: std::collections::HashMap<i32, ForeignWebMapMeta>,
+    pub active_area_id: Option<i32>,
+    pub last_active_map_id: Option<i32>,
+    pub updated_at: Instant,
+}
+
+/// Tracks the last local pin query fed into `NavController` / `RadarPins` so stationary ticks
+/// do zero work in No-Browser mode.
+#[derive(Debug, Clone, Default)]
+pub struct LocalPinFeedCache {
+    pub last_map_id: i32,
+    pub last_lat: f64,
+    pub last_lng: f64,
+    pub last_filter_gen: u64,
+    pub last_journal_gen: u64,
+    pub last_radar_on: bool,
+    pub last_had_pins: bool,
+    pub filter_gen: u64,
+    pub journal_gen: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct WmHotkeysCache {
+    pub at: Instant,
+    pub key_hash: u64,
+    pub rows: Vec<gh_hud::world_map::HotkeyRow>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WmRoutesRuntimeState {
+    pub catalog_seq: u64,
+    pub comm_packs: Vec<gh_hud::world_map::CommunityPackRow>,
+    pub comm_total_count: usize,
+    pub comm_has_more: bool,
+    pub comm_loading: bool,
+    pub comm_error: Option<String>,
+    pub comm_search_hint: Option<String>,
+    pub preview_seq: u64,
+    pub comm_preview_loading: bool,
+    pub comm_preview: Option<gh_hud::world_map::CommunityPreviewUiData>,
+    pub comm_preview_error: Option<String>,
+    pub comm_download_title: Option<String>,
+    pub comm_download_done: usize,
+    pub comm_download_total: usize,
+    pub comm_download_error: Option<String>,
+    pub route_export_status: Option<String>,
+    pub cached_hotkeys: Option<WmHotkeysCache>,
+    pub last_snapshot: Option<gh_hud::world_map::WorldMapSnapshot>,
+}
+
+pub const FOREIGN_PINS_CACHE_FILENAME: &str = "foreign_pins_cache_v1.json";
+const MAX_CACHED_WEB_PINS_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_WEB_PINS_PER_MAP: usize = 10_000;
+
+/// Persistent snapshot of the last pins synced from each Web Map provider (`appsample`,
+/// `kongying`, `hoyolab`, `miyoushe`) per map so closing the browser or launching directly
+/// into No-Browser mode preserves synced pins & progress across all 4 web maps.
+type CachedWebPinsFingerprint = u64;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct CachedWebPinsSnapshot {
+    #[serde(default)]
+    pub last_provider: String,
+    #[serde(default)]
+    pub by_provider: std::collections::BTreeMap<String, std::collections::BTreeMap<i32, Vec<RadarPin>>>,
+    #[serde(default)]
+    pub meta_by_provider:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<i32, ForeignWebMapMeta>>,
+    #[serde(skip)]
+    last_fp: std::collections::HashMap<(String, i32), CachedWebPinsFingerprint>,
+}
+
+impl CachedWebPinsSnapshot {
+    pub fn load_from_disk(path: &std::path::Path) -> Self {
+        let Ok(bytes) =
+            gh_core::atomic_io::read_bytes_no_follow_bounded(path, MAX_CACHED_WEB_PINS_FILE_BYTES)
+        else {
+            return Self::default();
+        };
+        let Ok(mut parsed) = serde_json::from_slice::<Self>(&bytes) else {
+            return Self::default();
+        };
+        parsed.by_provider.retain(|prov, maps| {
+            matches!(prov.as_str(), "hoyolab" | "miyoushe" | "appsample" | "kongying")
+                && !maps.is_empty()
+        });
+        parsed.meta_by_provider.retain(|prov, _| {
+            matches!(prov.as_str(), "hoyolab" | "miyoushe" | "appsample" | "kongying")
+        });
+        for (prov, maps) in &mut parsed.by_provider {
+            maps.retain(|&mid, pins| {
+                LocalCatalogManager::is_allowed_map_id(mid) && !pins.is_empty()
+            });
+            for (&mid, pins) in maps.iter_mut() {
+                pins.truncate(MAX_CACHED_WEB_PINS_PER_MAP);
+                let meta = parsed
+                    .meta_by_provider
+                    .get(prov)
+                    .and_then(|m| m.get(&mid));
+                parsed
+                    .last_fp
+                    .insert((prov.clone(), mid), Self::fingerprint(pins, meta));
+            }
+        }
+        parsed
+    }
+
+    fn fingerprint(
+        pins: &[RadarPin],
+        meta: Option<&ForeignWebMapMeta>,
+    ) -> CachedWebPinsFingerprint {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        pins.len().hash(&mut h);
+        for p in pins {
+            p.id.hash(&mut h);
+            p.marked.hash(&mut h);
+            p.lat.to_bits().hash(&mut h);
+            p.lng.to_bits().hash(&mut h);
+            p.category.hash(&mut h);
+        }
+        if let Some(m) = meta {
+            true.hash(&mut h);
+            m.total_visible.hash(&mut h);
+            m.marked_visible.hash(&mut h);
+            m.explicitly_empty.hash(&mut h);
+            m.categories.len().hash(&mut h);
+            for c in &m.categories {
+                c.name.hash(&mut h);
+                c.total_count.hash(&mut h);
+                c.collected_count.hash(&mut h);
+            }
+        } else {
+            false.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    pub fn update_provider_map(
+        &mut self,
+        provider: &str,
+        map_id: i32,
+        pins: Vec<RadarPin>,
+    ) -> bool {
+        self.update_provider_map_with_meta(provider, map_id, pins, None)
+    }
+
+    pub fn update_provider_map_with_meta(
+        &mut self,
+        provider: &str,
+        map_id: i32,
+        mut pins: Vec<RadarPin>,
+        meta: Option<ForeignWebMapMeta>,
+    ) -> bool {
+        let prov = provider.trim().to_ascii_lowercase();
+        if !matches!(prov.as_str(), "hoyolab" | "miyoushe" | "appsample" | "kongying")
+            || !LocalCatalogManager::is_allowed_map_id(map_id)
+        {
+            return false;
+        }
+        pins.truncate(MAX_CACHED_WEB_PINS_PER_MAP);
+        let fp = Self::fingerprint(&pins, meta.as_ref());
+        let key = (prov.clone(), map_id);
+        let provider_changed = self.last_provider != prov;
+        self.last_provider = prov.clone();
+        if self.last_fp.get(&key) == Some(&fp) && !provider_changed {
+            return false;
+        }
+        self.last_fp.insert(key, fp);
+        if pins.is_empty() {
+            if let Some(m) = self.by_provider.get_mut(&prov) {
+                m.remove(&map_id);
+                if m.is_empty() {
+                    self.by_provider.remove(&prov);
+                }
+            }
+            if let Some(mm) = self.meta_by_provider.get_mut(&prov) {
+                mm.remove(&map_id);
+                if mm.is_empty() {
+                    self.meta_by_provider.remove(&prov);
+                }
+            }
+        } else {
+            self.by_provider.entry(prov.clone()).or_default().insert(map_id, pins);
+            if let Some(m) = meta {
+                self.meta_by_provider.entry(prov).or_default().insert(map_id, m);
+            }
+        }
+        true
+    }
+
+    fn infer_provider_scope<'a>(provider: Option<&'a str>, pin_id: &str) -> Option<&'a str> {
+        if pin_id.starts_with("appsample:") {
+            return Some("appsample");
+        }
+        if pin_id.starts_with("kongying:") {
+            return Some("kongying");
+        }
+        if let Some(p) = provider {
+            let p_trim = p.trim();
+            if matches!(p_trim, "hoyolab" | "miyoushe" | "appsample" | "kongying") {
+                return Some(p_trim);
+            }
+        }
+        None
+    }
+
+    pub fn set_pin_marked_for_provider(
+        &mut self,
+        provider: Option<&str>,
+        map_id: i32,
+        pin_id: &str,
+        marked: bool,
+    ) -> Option<String> {
+        let scoped = Self::infer_provider_scope(provider, pin_id);
+        let mut flipped_cat: Option<String> = None;
+        for (prov, maps) in &mut self.by_provider {
+            if let Some(want) = scoped
+                && prov != want
+            {
+                continue;
+            }
+            if let Some(pins) = maps.get_mut(&map_id) {
+                let mut map_hit = false;
+                let mut hit_cat = String::new();
+                for p in pins.iter_mut() {
+                    if p.id == pin_id && p.marked != marked {
+                        p.marked = marked;
+                        hit_cat = p.category.trim().to_owned();
+                        map_hit = true;
+                    }
+                }
+                if map_hit {
+                    if flipped_cat.is_none() {
+                        flipped_cat = Some(hit_cat.clone());
+                    }
+                    if let Some(meta) = self
+                        .meta_by_provider
+                        .get_mut(prov)
+                        .and_then(|m| m.get_mut(&map_id))
+                    {
+                        if marked {
+                            meta.marked_visible =
+                                meta.marked_visible.saturating_add(1).min(meta.total_visible);
+                        } else {
+                            meta.marked_visible = meta.marked_visible.saturating_sub(1);
+                        }
+                        if !hit_cat.is_empty()
+                            && let Some(cat) = meta.categories.iter_mut().find(|c| c.name == hit_cat)
+                        {
+                            if marked {
+                                cat.collected_count =
+                                    cat.collected_count.saturating_add(1).min(cat.total_count);
+                            } else {
+                                cat.collected_count = cat.collected_count.saturating_sub(1);
+                            }
+                        }
+                    }
+                    let meta_ref = self.meta_by_provider.get(prov).and_then(|m| m.get(&map_id));
+                    self.last_fp
+                        .insert((prov.clone(), map_id), Self::fingerprint(pins, meta_ref));
+                }
+            }
+        }
+        flipped_cat
+    }
+
+    pub fn set_pin_marked(&mut self, map_id: i32, pin_id: &str, marked: bool) -> bool {
+        self.set_pin_marked_for_provider(None, map_id, pin_id, marked)
+            .is_some()
+    }
+
+    /// Serializes the snapshot while guaranteeing the output stays under
+    /// `MAX_CACHED_WEB_PINS_FILE_BYTES` so `load_from_disk` never drops the entire cache on restart.
+    pub fn serialize_bounded(&mut self) -> Option<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(self).ok()?;
+        while bytes.len() > MAX_CACHED_WEB_PINS_FILE_BYTES {
+            // Evict largest map from non-active providers first, then largest map overall.
+            let victim = self
+                .by_provider
+                .iter()
+                .filter(|(p, _)| **p != self.last_provider)
+                .flat_map(|(p, maps)| maps.iter().map(move |(&mid, v)| (p.clone(), mid, v.len())))
+                .max_by_key(|(_, _, len)| *len)
+                .or_else(|| {
+                    self.by_provider
+                        .iter()
+                        .flat_map(|(p, maps)| {
+                            maps.iter().map(move |(&mid, v)| (p.clone(), mid, v.len()))
+                        })
+                        .max_by_key(|(_, _, len)| *len)
+                });
+            let Some((vprov, vmid, vlen)) = victim else {
+                break;
+            };
+            let total_maps: usize = self.by_provider.values().map(std::collections::BTreeMap::len).sum();
+            if total_maps > 1 {
+                if let Some(m) = self.by_provider.get_mut(&vprov) {
+                    m.remove(&vmid);
+                    if m.is_empty() {
+                        self.by_provider.remove(&vprov);
+                    }
+                }
+                if let Some(mm) = self.meta_by_provider.get_mut(&vprov) {
+                    mm.remove(&vmid);
+                    if mm.is_empty() {
+                        self.meta_by_provider.remove(&vprov);
+                    }
+                }
+                self.last_fp.remove(&(vprov, vmid));
+            } else if vlen > 1 {
+                if let Some(pins) = self
+                    .by_provider
+                    .get_mut(&vprov)
+                    .and_then(|m| m.get_mut(&vmid))
+                {
+                    pins.truncate(vlen / 2);
+                    let meta_ref = self
+                        .meta_by_provider
+                        .get(&vprov)
+                        .and_then(|m| m.get(&vmid));
+                    self.last_fp
+                        .insert((vprov, vmid), Self::fingerprint(pins, meta_ref));
+                }
+            } else {
+                break;
+            }
+            bytes = serde_json::to_vec(self).ok()?;
+        }
+        (bytes.len() <= MAX_CACHED_WEB_PINS_FILE_BYTES).then_some(bytes)
+    }
+
+    pub fn pins_for_provider_map(
+        &self,
+        provider: &str,
+        map_id: i32,
+    ) -> Option<(Vec<RadarPin>, Option<ForeignWebMapMeta>)> {
+        let prov = provider.trim().to_ascii_lowercase();
+        let pins = self.by_provider.get(&prov)?.get(&map_id)?;
+        if pins.is_empty() {
+            return None;
+        }
+        let meta = self
+            .meta_by_provider
+            .get(&prov)
+            .and_then(|m| m.get(&map_id))
+            .cloned();
+        Some((pins.clone(), meta))
+    }
+
+    pub fn meta_for_provider_map(&self, provider: &str, map_id: i32) -> Option<ForeignWebMapMeta> {
+        let prov = provider.trim().to_ascii_lowercase();
+        self.meta_by_provider
+            .get(&prov)
+            .and_then(|m| m.get(&map_id))
+            .cloned()
+    }
+
+    pub fn pins_for_map(
+        &self,
+        map_id: i32,
+        preferred_provider: Option<&str>,
+        allow_official: bool,
+    ) -> Option<(String, Vec<RadarPin>)> {
+        let mut candidates: Vec<&str> = Vec::with_capacity(4);
+        if let Some(p) = preferred_provider
+            && !p.is_empty()
+            && p != "offline"
+        {
+            candidates.push(p);
+        }
+        if !self.last_provider.is_empty() && !candidates.contains(&self.last_provider.as_str()) {
+            candidates.push(self.last_provider.as_str());
+        }
+        for fb in ["appsample", "kongying", "hoyolab", "miyoushe"] {
+            if !candidates.contains(&fb) {
+                candidates.push(fb);
+            }
+        }
+        for prov in candidates {
+            if !allow_official && is_official_web_provider(prov) {
+                continue;
+            }
+            if let Some(pins) = self.by_provider.get(prov).and_then(|m| m.get(&map_id))
+                && !pins.is_empty()
+            {
+                return Some((prov.to_owned(), pins.clone()));
+            }
+        }
+        None
+    }
+
+    pub fn find_pin_for_provider(
+        &self,
+        provider: Option<&str>,
+        map_id: i32,
+        pin_id: &str,
+    ) -> Option<RadarPin> {
+        if let Some(want) = Self::infer_provider_scope(provider, pin_id) {
+            return self
+                .by_provider
+                .get(want)
+                .and_then(|maps| maps.get(&map_id))
+                .and_then(|pins| pins.iter().find(|p| p.id == pin_id).cloned());
+        }
+        if !self.last_provider.is_empty()
+            && let Some(p) = self
+                .by_provider
+                .get(&self.last_provider)
+                .and_then(|maps| maps.get(&map_id))
+                .and_then(|pins| pins.iter().find(|p| p.id == pin_id).cloned())
+        {
+            return Some(p);
+        }
+        for maps in self.by_provider.values() {
+            if let Some(pins) = maps.get(&map_id)
+                && let Some(p) = pins.iter().find(|p| p.id == pin_id)
+            {
+                return Some(p.clone());
+            }
+        }
+        None
+    }
+
+    pub fn find_pin(&self, map_id: i32, pin_id: &str) -> Option<RadarPin> {
+        self.find_pin_for_provider(None, map_id, pin_id)
+    }
+}
+
+pub const WORLD_MAP_IDS: [i32; 7] = [2, 7, 9, 34, 36, 37, 40];
+pub type WmDiskMetaEntry = (Instant, Vec<SavedRouteMeta>, Option<String>, [bool; 7]);
+pub type WmPinsCacheKey = (i32, i32, u64, u64, u64, bool, u8, u64);
+
+#[derive(Debug, Clone)]
+pub struct WmPinsCacheData {
+    pub pins: Arc<Vec<RadarPin>>,
+    pub collected_by_label: Arc<std::collections::HashMap<u32, u32>>,
+    pub collected_by_area: Arc<std::collections::HashMap<u16, u32>>,
+    pub total_by_area: Arc<std::collections::HashMap<u16, u32>>,
+    pub foreign_provider: Option<String>,
+    pub foreign_meta: Option<ForeignWebMapMeta>,
+}
+
+pub type WmPinsCacheEntry = (WmPinsCacheKey, WmPinsCacheData);
+
+struct JournalWriterInner {
+    next_seq: u64,
+    pending: Option<(u64, Vec<u8>)>,
+    sync_req: VecDeque<(u64, Vec<u8>, std::sync::mpsc::SyncSender<CoreResult<()>>)>,
+    closed: bool,
+}
+
+struct JournalWriterShared {
+    state: (Mutex<JournalWriterInner>, std::sync::Condvar),
+    path: PathBuf,
+    write_backup: bool,
+}
+
+impl JournalWriterShared {
+    fn write_bytes(&self, encoded: &[u8]) -> CoreResult<()> {
+        if self.write_backup {
+            SyncJournalStore::write_serialized_atomic(&self.path, encoded, true)
+        } else {
+            if let Some(parent) = self.path.parent() {
+                let _ = create_dir_all_no_reparse(parent);
+            }
+            gh_core::atomic_io::write_bytes_atomic(&self.path, encoded)
+        }
+    }
+
+    fn schedule(&self, encoded: Vec<u8>) {
+        let (lock, cv) = &self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            drop(st);
+            let _ = self.write_bytes(&encoded);
+            return;
+        }
+        st.next_seq = st.next_seq.saturating_add(1);
+        let seq = st.next_seq;
+        // Overwrite the single pending slot so bursts never block callers or race direct writes.
+        st.pending = Some((seq, encoded));
+        cv.notify_one();
+    }
+
+    fn flush_bytes_sync(&self, encoded: Vec<u8>) -> CoreResult<()> {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let (lock, cv) = &self.state;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                drop(st);
+                return self.write_bytes(&encoded);
+            }
+            st.next_seq = st.next_seq.saturating_add(1);
+            let seq = st.next_seq;
+            // Supersede any earlier debounced payload so `.bak`/rename stays strictly serialized.
+            st.pending = None;
+            st.sync_req.push_back((seq, encoded, done_tx));
+            cv.notify_one();
+        }
+        match done_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(res) => res,
+            Err(_) => Err(CoreError::Sync("sync journal writer timed out".into())),
+        }
+    }
+}
+
+pub struct SyncJournalAsyncWriter {
+    shared: Arc<JournalWriterShared>,
+}
+
+impl SyncJournalAsyncWriter {
+    fn new(path: PathBuf) -> Self {
+        Self::new_with_options(path, "gh-journal-writer", true)
+    }
+
+    fn new_with_options(path: PathBuf, thread_name: &str, write_backup: bool) -> Self {
+        let shared = Arc::new(JournalWriterShared {
+            state: (
+                Mutex::new(JournalWriterInner {
+                    next_seq: 0,
+                    pending: None,
+                    sync_req: VecDeque::new(),
+                    closed: false,
+                }),
+                std::sync::Condvar::new(),
+            ),
+            path,
+            write_backup,
+        });
+        let worker_shared = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
+                const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
+                enum Work {
+                    Sync(Vec<u8>, std::sync::mpsc::SyncSender<CoreResult<()>>),
+                    Debounced(Vec<u8>),
+                    Exit,
+                }
+                let mut debounce_deadline: Option<Instant> = None;
+                loop {
+                    let work = {
+                        let (lock, cv) = &worker_shared.state;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some((sync_seq, bytes, ack)) = st.sync_req.pop_front() {
+                                if st
+                                    .pending
+                                    .as_ref()
+                                    .is_some_and(|(pseq, _)| *pseq < sync_seq)
+                                {
+                                    st.pending = None;
+                                }
+                                debounce_deadline = None;
+                                break Work::Sync(bytes, ack);
+                            }
+                            if st.closed {
+                                if let Some((_, bytes)) = st.pending.take() {
+                                    break Work::Debounced(bytes);
+                                }
+                                break Work::Exit;
+                            }
+                            if st.pending.is_some() {
+                                let deadline = *debounce_deadline
+                                    .get_or_insert_with(|| Instant::now() + DEBOUNCE);
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    let (_, bytes) =
+                                        st.pending.take().expect("pending checked Some");
+                                    debounce_deadline = None;
+                                    break Work::Debounced(bytes);
+                                }
+                                let (next_st, _) = cv
+                                    .wait_timeout(st, deadline - now)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st = next_st;
+                            } else {
+                                debounce_deadline = None;
+                                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                        }
+                    };
+                    match work {
+                        Work::Sync(bytes, ack) => {
+                            let res = worker_shared.write_bytes(&bytes);
+                            let _ = ack.send(res);
+                        }
+                        Work::Debounced(bytes) => {
+                            let _ = worker_shared.write_bytes(&bytes);
+                        }
+                        Work::Exit => break,
+                    }
+                }
+            });
+        if spawned.is_err() {
+            let mut st = shared.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+        }
+        Self { shared }
+    }
+
+    pub fn schedule(&self, encoded: Vec<u8>) {
+        self.shared.schedule(encoded);
+    }
+
+    pub fn flush_bytes_sync(&self, encoded: Vec<u8>) -> CoreResult<()> {
+        self.shared.flush_bytes_sync(encoded)
+    }
+
+    pub fn flush(&self, encoded: Vec<u8>) {
+        let _ = self.flush_bytes_sync(encoded);
+    }
+
+    fn handle(&self) -> Arc<JournalWriterShared> {
+        Arc::clone(&self.shared)
+    }
+}
+
+impl Drop for SyncJournalAsyncWriter {
+    fn drop(&mut self) {
+        let (lock, cv) = &self.shared.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        cv.notify_all();
+    }
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub config_path: PathBuf,
@@ -932,6 +1733,9 @@ pub struct AppState {
     pub radar_active: AtomicBool,
     pub radar_pins: Mutex<Option<(i32, Arc<Vec<RadarPin>>)>>,
     pub radar_pins_gen: AtomicU64,
+    pub foreign_pins_cache: Mutex<CachedWebPinsSnapshot>,
+    pub foreign_pins_cache_gen: AtomicU64,
+    pub foreign_pins_writer: Mutex<Option<SyncJournalAsyncWriter>>,
     pub radar_overlay_cache: Mutex<Option<CachedRadarOverlay>>,
     pub radar_nearby_coverage: Mutex<Option<RadarNearbyCoverage>>,
     /// Screen offset passed to `RadarMapController::new_with_offset` (`(0, 0)` live;
@@ -949,6 +1753,32 @@ pub struct AppState {
     pub guide_video_state: Mutex<GuideVideoRuntimeState>,
     pub kongying_video_index: Arc<KongyingVideoIndex>,
     pub label_catalog: HoYoLABLabelCatalog,
+    pub local_catalog: Arc<LocalCatalogManager>,
+    pub local_filters: Mutex<LocalFilterState>,
+    pub local_filters_edited_offline: Mutex<std::collections::BTreeSet<i32>>,
+    pub live_web_filters: Mutex<Option<LiveWebFilterState>>,
+    pub sync_journal: Mutex<SyncJournalStore>,
+    pub local_pin_feed: Mutex<LocalPinFeedCache>,
+    pub world_map: Arc<gh_hud::world_map::WorldMapHandle>,
+    pub wm_selected_map_id: std::sync::atomic::AtomicI32,
+    pub wm_selected_area_id: std::sync::atomic::AtomicI32,
+    pub wm_show_waypoints: AtomicBool,
+    pub wm_selected_pin_id: Mutex<Option<String>>,
+    pub wm_disk_meta_cache: Mutex<Option<WmDiskMetaEntry>>,
+    pub wm_disk_meta_refreshing: AtomicBool,
+    pub wm_pins_cache: Mutex<Option<WmPinsCacheEntry>>,
+    pub wm_snapshot_rev: AtomicU64,
+    pub wm_refresh_pending: AtomicBool,
+    pub wm_comm_skip_marked: AtomicBool,
+    pub wm_open_epoch: AtomicU64,
+    pub wm_action_tx:
+        Mutex<Option<std::sync::mpsc::SyncSender<(u64, gh_hud::world_map::WorldMapAction)>>>,
+    pub wm_action_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    pub autostart_cache: Mutex<Option<(Instant, gh_win32::game_settings::AutostartStatus)>>,
+    pub wm_last_manual_floor_locked: AtomicBool,
+    pub sync_journal_writer: Mutex<Option<SyncJournalAsyncWriter>>,
+    pub restored_route_notice_pending: Mutex<Option<(String, usize, usize)>>,
+    pub wm_routes: Mutex<WmRoutesRuntimeState>,
     pub live_assets: Arc<RwLock<LiveMapAssets>>,
     pub affine_registry: PerMapAffineRegistry,
     pub minimap_recorder: Mutex<Option<Arc<MinimapRecorder>>>,
@@ -961,6 +1791,16 @@ pub struct AppState {
     pub updater: Arc<AppUpdater>,
     pub stop_tx: watch::Sender<bool>,
     pub start_instant: Instant,
+}
+
+#[inline]
+fn is_official_web_provider(provider: &str) -> bool {
+    matches!(provider, "hoyolab" | "miyoushe")
+}
+
+#[inline]
+fn is_official_sync_provider(provider: SyncProvider) -> bool {
+    matches!(provider, SyncProvider::Hoyolab | SyncProvider::Miyoushe)
 }
 
 impl AppState {
@@ -1242,6 +2082,12 @@ impl AppState {
             });
         old_assets.hd_provider.close();
         old_assets.ug_provider.close();
+        self.local_catalog.invalidate_map_cache(None);
+        self.local_pin_feed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter_gen += 1;
+        self.invalidate_wm_disk_meta_cache();
     }
 
     /// Rebuilds the live tracking stack from `data_dir` and hot-reloads it into `AppState`.
@@ -1387,19 +2233,75 @@ impl AppState {
         let Some(tray) = tray_opt else {
             return;
         };
-        let (hud_on, radar_on) = {
-            let g = self.config.read().unwrap_or_else(|e| e.into_inner());
-            (g.nav_hud_enabled, g.radar_enabled)
-        };
-        tray.set_overlay_toggles(hud_on, radar_on);
         let active = self.engine_active.load(Ordering::Acquire);
         if !active {
             tray.set_state(TrayState::Paused, "", Some(false));
-        } else if self.server.has_active_client(10.0) {
+        } else if self.server.has_active_map_client(10.0) {
             tray.set_state(TrayState::Connected, "", Some(true));
         } else {
             tray.set_state(TrayState::Idle, "", Some(true));
         }
+    }
+
+    pub fn autostart_status(&self) -> gh_win32::game_settings::AutostartStatus {
+        if gh_win32::virtual_desktop::active().is_some() {
+            return gh_win32::game_settings::query_autostart_status(true);
+        }
+        if self.paths.mode != gh_core::paths::RuntimeMode::Installed {
+            return gh_win32::game_settings::AutostartStatus::unsupported("not_installed");
+        }
+        const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+        if let Some((at, ref st)) = *self.autostart_cache.lock().unwrap_or_else(|e| e.into_inner())
+            && at.elapsed() < TTL
+        {
+            return st.clone();
+        }
+        let fresh = gh_win32::game_settings::query_autostart_status(true);
+        *self.autostart_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), fresh.clone()));
+        fresh
+    }
+
+    pub fn autostart_status_nonblocking(&self) -> gh_win32::game_settings::AutostartStatus {
+        if cfg!(test) || gh_win32::virtual_desktop::active().is_some() {
+            return self.autostart_status();
+        }
+        if self.paths.mode != gh_core::paths::RuntimeMode::Installed {
+            return gh_win32::game_settings::AutostartStatus::unsupported("not_installed");
+        }
+        if let Some((_, ref st)) = *self.autostart_cache.lock().unwrap_or_else(|e| e.into_inner()) {
+            return st.clone();
+        }
+        // First open before `gh-wm-disk-meta` completes its async COM query: return optimistic
+        // supported-default so Win32 WndProc / World Map snapshots never stall on COM RPC.
+        gh_win32::game_settings::AutostartStatus {
+            supported: true,
+            enabled: false,
+            reason: None,
+        }
+    }
+
+    pub fn set_autostart(
+        &self,
+        enabled: bool,
+    ) -> CoreResult<gh_win32::game_settings::AutostartStatus> {
+        let installed = self.paths.mode == gh_core::paths::RuntimeMode::Installed
+            || gh_win32::virtual_desktop::active().is_some();
+        let st = gh_win32::game_settings::set_autostart_enabled(installed, enabled)
+            .map_err(CoreError::Sync)?;
+        *self.autostart_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), st.clone()));
+        self.server.broadcast(
+            json!({
+                "type": "AUTOSTART_UPDATED",
+                "autostart_enabled": st.enabled,
+                "autostart_supported": st.supported,
+                "autostart_reason": st.reason,
+            }),
+            false,
+            false,
+        );
+        Ok(st)
     }
 
     pub fn build_lan_state_payload(&self) -> Value {
@@ -1652,12 +2554,27 @@ impl AppState {
                 };
 
                 let sent = self.broadcast_nav_mark(&resolved_pin, action);
+                if sent {
+                    self.mirror_live_pin_mark(
+                        resolved_pin.map_id,
+                        &resolved_pin.id,
+                        action != "unmark",
+                    );
+                } else if self.pin_source_mode() == "no_browser_local" {
+                    let op_act = if action == "unmark" {
+                        PinOpAction::Unmark
+                    } else {
+                        PinOpAction::Mark
+                    };
+                    self.record_local_journal_op(resolved_pin.map_id, &resolved_pin.id, op_act);
+                }
                 if action == "mark" && !sent {
                     self.nav_controller
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .mark_local_only_collected(&resolved_pin.id);
                 }
+                self.refresh_world_map_if_open();
                 if action == "mark" || action == "unmark" {
                     let section_pushed =
                         action == "mark" && self.maybe_notify_route_section_completion();
@@ -1981,6 +2898,7 @@ impl AppState {
         }
         self.push_lan_snapshot(true);
         self.broadcast_active_target_state(false);
+        self.refresh_world_map_if_open();
     }
 
     /// Restarts the sections of the active farm route whose spots have respawned; returns how many.
@@ -2135,6 +3053,13 @@ impl AppState {
         }
 
         if let Some((_, _, mut doc)) = restored {
+            let notice_title = doc.title.clone();
+            let notice_total = doc.sections.len().max(1);
+            let notice_sec = saved_entry
+                .as_ref()
+                .map_or(0, |e| e.active_section_idx)
+                .min(notice_total.saturating_sub(1))
+                + 1;
             doc.normalize_and_enrich(Some(&maps_db));
             if route_doc_needs_guide_enrichment(&doc) {
                 let _ = enrich_route_doc_guide_pins_cached_only(
@@ -2162,10 +3087,41 @@ impl AppState {
                     nav.restore_section_completed_at(&entry.section_completed_at_ms);
                 }
             }
+            *self
+                .restored_route_notice_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some((notice_title, notice_sec, notice_total));
             self.push_route_state_update();
         } else {
             self.sync_tracker_ug_route_hints();
         }
+    }
+
+    pub fn maybe_show_restored_route_notice(&self, game_rect: Option<RectI32>) {
+        let pending = self
+            .restored_route_notice_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some((title, sec, total)) = pending else {
+            return;
+        };
+        let wm_hk = self.hotkey_mgr.get_display_name("world_map_toggle");
+        self.hud_toast.show_toast(
+            &t("toast.route.resumed_title", &[("title", &title)]),
+            &t(
+                "toast.route.resumed_detail",
+                &[
+                    ("sec", &sec.to_string()),
+                    ("total", &total.to_string()),
+                    ("wm_hk", &wm_hk),
+                ],
+            ),
+            ToastKind::Info,
+            4500,
+            game_rect,
+        );
     }
 
     pub fn persist_active_route_state(&self) {
@@ -2463,6 +3419,10 @@ impl AppState {
                     }
                     nav.route_status_json()
                 };
+                *self
+                    .restored_route_notice_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 self.persist_active_route_state();
                 self.push_route_state_update();
                 self.record_diag_event(
@@ -2643,6 +3603,10 @@ impl AppState {
                     nav.clear_route_document();
                     nav.route_status_json()
                 };
+                *self
+                    .restored_route_notice_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 self.persist_active_route_state();
                 self.push_route_state_update();
                 self.record_diag_event("route_clear", "cleared");
@@ -2713,6 +3677,7 @@ impl AppState {
                     doc.normalize_and_enrich(Some(&maps_db));
                 }
                 let _ = save_route_to_library(&self.paths.routes_dir(), &doc)?;
+                self.invalidate_wm_disk_meta_cache();
                 let fname = doc.suggested_filename();
                 if !is_explicit && !only_enabled {
                     {
@@ -2916,16 +3881,13 @@ impl AppState {
                 let dir = self.paths.routes_dir();
                 create_dir_all_no_reparse(&dir)?;
                 ensure_no_reparse_in_path(&dir)?;
-                let canon = std::fs::canonicalize(&dir)?;
                 #[cfg(windows)]
-                if let Some(desk) = gh_win32::virtual_desktop::active() {
-                    desk.on_open(&canon.to_string_lossy());
-                } else {
-                    let _ = std::process::Command::new("explorer.exe").arg(&canon).spawn();
+                {
+                    let _ = gh_win32::sys_info::reveal_path_in_explorer(&dir);
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = std::process::Command::new("xdg-open").arg(&canon).spawn();
+                    let _ = gh_linux::sys_info::reveal_path_in_explorer(&dir);
                 }
                 Ok(json!({ "opened": true }))
             }
@@ -2965,6 +3927,7 @@ impl AppState {
                 }
                 let saved_filename = if json_truthy(req.get("save"), false) {
                     let _ = save_route_to_library(&self.paths.routes_dir(), &merged)?;
+                    self.invalidate_wm_disk_meta_cache();
                     Some(merged.suggested_filename())
                 } else {
                     None
@@ -3023,6 +3986,7 @@ impl AppState {
                 )?;
                 let saved_filename = if json_truthy(req.get("save"), false) {
                     let _ = save_route_to_library(&self.paths.routes_dir(), &doc)?;
+                    self.invalidate_wm_disk_meta_cache();
                     Some(doc.suggested_filename())
                 } else {
                     None
@@ -3229,6 +4193,7 @@ impl AppState {
                 let doc = out.doc;
                 let saved_filename = if json_truthy(req.get("save"), false) {
                     let _ = save_route_to_library(&self.paths.routes_dir(), &doc)?;
+                    self.invalidate_wm_disk_meta_cache();
                     Some(doc.suggested_filename())
                 } else {
                     None
@@ -3273,6 +4238,7 @@ impl AppState {
                 }
                 let deleted = delete_saved_route(&self.paths.routes_dir(), &fname)?;
                 if deleted {
+                    self.invalidate_wm_disk_meta_cache();
                     let snapshot = {
                         let mut rs = self.route_state.lock().unwrap_or_else(|e| e.into_inner());
                         rs.persisted_state.progress_by_key.remove(&fname);
@@ -3642,9 +4608,47 @@ impl AppState {
         }
 
         self.anchor_seq.fetch_add(1, Ordering::AcqRel);
+        if self.pin_source_mode() == "no_browser_local"
+            && !self.refresh_local_pins_from_loaded_index(map_id, world_y, world_x)
+        {
+            self.local_catalog.ensure_map_loading_async(map_id, None);
+        }
+        let fid_str = floor_id.map(|f| f.to_string());
+        {
+            let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = nav.compute_guidance(
+                world_y,
+                world_x,
+                Some(res.heading),
+                map_id,
+                fid_str.as_deref(),
+                is_ug,
+                "TRACKING",
+                &floor_name,
+            );
+        }
         self.prefetch_underground_overlays_around(map_id, world_x, world_y);
         if self.radar_active.load(Ordering::Acquire) {
             self.prefetch_radar_tiles_around(map_id, world_x, world_y);
+        }
+        let wm_refreshed = if self.world_map.is_open() {
+            self.push_world_map_player_ex(
+                map_id,
+                world_x,
+                world_y,
+                Some(res.heading),
+                Some(res.heading),
+                is_ug,
+                floor_id,
+                floor_name.clone(),
+                true,
+            )
+        } else {
+            false
+        };
+        self.broadcast_active_target_state(false);
+        if !wm_refreshed {
+            self.refresh_world_map_if_open();
         }
         self.push_lan_snapshot(true);
     }
@@ -3781,6 +4785,40 @@ impl AppState {
             }
         }
         self.anchor_seq.fetch_add(1, Ordering::AcqRel);
+        if self.pin_source_mode() == "no_browser_local"
+            && !self.refresh_local_pins_from_loaded_index(eff_map_id, world_y, world_x)
+        {
+            self.local_catalog.ensure_map_loading_async(eff_map_id, None);
+        }
+        let eff_fid_str = eff_fid.map(|f| f.to_string());
+        {
+            let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = nav.compute_guidance(
+                world_y,
+                world_x,
+                heading_opt,
+                eff_map_id,
+                eff_fid_str.as_deref(),
+                is_underground,
+                "TRACKING",
+                &eff_fname,
+            );
+        }
+        let wm_refreshed = if self.world_map.is_open() {
+            self.push_world_map_player_ex(
+                eff_map_id,
+                world_x,
+                world_y,
+                heading_opt,
+                heading_opt,
+                is_underground,
+                eff_fid,
+                eff_fname.clone(),
+                true,
+            )
+        } else {
+            false
+        };
         let payload = json!({
             "type": "SYNC_POSITION_ONLY",
             "source": "manual",
@@ -3803,6 +4841,10 @@ impl AppState {
             "manual_floor_locked": lock_floor,
         });
         self.server.broadcast(payload, false, false);
+        self.broadcast_active_target_state(false);
+        if !wm_refreshed {
+            self.refresh_world_map_if_open();
+        }
         self.push_lan_snapshot(true);
         let _ = self.audio.play_cue(AudioCue::MapSync, "info", false);
         self.nav_flash(
@@ -3861,6 +4903,7 @@ impl AppState {
                 2.0,
                 &[],
             );
+            self.refresh_world_map_if_open();
         }
         cleared
     }
@@ -4020,7 +5063,14 @@ impl AppState {
         hid_opt: Option<&str>,
         guide: &PinGuide,
     ) {
-        self.apply_guide_for(source_pin_id, guide);
+        let replace_fields = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .nav_hud_guide_source
+            != "auto"
+            && (!guide.description.is_empty() || !guide.image_url.is_empty());
+        self.apply_guide_inner(source_pin_id, guide, replace_fields);
         if let Some(lead) = preview_lead
             && display_pin_id != source_pin_id
         {
@@ -4054,7 +5104,7 @@ impl AppState {
                     .map(|p| p.id.clone())
             };
             if let Some(cur_id) = shared_cur_id {
-                self.apply_guide_for(&cur_id, guide);
+                self.apply_guide_inner(&cur_id, guide, replace_fields);
             }
         }
         if guide.video_url.is_some()
@@ -4351,7 +5401,28 @@ impl AppState {
         };
         let weak = Arc::downgrade(self);
         runtime.spawn(async move {
-            tokio::time::sleep(GUIDE_VIDEO_PERMISSION_WAIT).await;
+            let tick = std::time::Duration::from_millis(if cfg!(test) { 50 } else { 250 });
+            let mut waited = std::time::Duration::ZERO;
+            while waited < GUIDE_VIDEO_PERMISSION_WAIT {
+                let step = tick.min(GUIDE_VIDEO_PERMISSION_WAIT - waited);
+                tokio::time::sleep(step).await;
+                waited += step;
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                let active_sid = state
+                    .guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_session_id;
+                if active_sid != session_id {
+                    return;
+                }
+                if !state.server.has_active_client(10.0) {
+                    state.fail_guide_video(session_id, "hud.flash.guide_video_to_image");
+                    return;
+                }
+            }
             let Some(state) = weak.upgrade() else {
                 return;
             };
@@ -4381,7 +5452,27 @@ impl AppState {
             }
             drop(state);
             loop {
-                tokio::time::sleep(GUIDE_VIDEO_START_WAIT).await;
+                let mut waited_start = std::time::Duration::ZERO;
+                while waited_start < GUIDE_VIDEO_START_WAIT {
+                    let step = tick.min(GUIDE_VIDEO_START_WAIT - waited_start);
+                    tokio::time::sleep(step).await;
+                    waited_start += step;
+                    let Some(state) = weak.upgrade() else {
+                        return;
+                    };
+                    let active_sid = state
+                        .guide_video_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active_session_id;
+                    if active_sid != session_id {
+                        return;
+                    }
+                    if !state.server.has_active_client(10.0) {
+                        state.fail_guide_video(session_id, "hud.flash.guide_video_to_image");
+                        return;
+                    }
+                }
                 let Some(state) = weak.upgrade() else {
                     return;
                 };
@@ -4472,6 +5563,11 @@ impl AppState {
 
     pub fn sync_guide_video_for_pin(self: &Arc<Self>, pin: Option<&NavPin>) {
         let guide_open = self.nav_hud.is_guide_open();
+        // Pure-Rust No-Browser rule: never start embedded browser video when no client is live.
+        if !self.server.has_active_client(10.0) {
+            self.stop_guide_video(true, !guide_open);
+            return;
+        }
         if !self.is_guide_video_enabled() || !guide_open {
             self.stop_guide_video(true, !guide_open);
             if self.is_guide_video_enabled()
@@ -4939,6 +6035,86 @@ impl AppState {
             self.ensure_guide_for_display(pin, pin, None);
         }
         self.sync_guide_video_for_pin(Some(pin));
+        self.prefetch_upcoming_guides(&pin.id);
+    }
+
+    fn prefetch_upcoming_guides(&self, anchor_pin_id: &str) {
+        if self.guide_fetcher.is_offline() {
+            return;
+        }
+        let lang = get_language();
+        let mut to_prefetch: Vec<(i32, String)> = Vec::with_capacity(2);
+        {
+            let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((doc, sec_idx)) = nav.active_route_doc()
+                && let Some(sec) = doc.sections.get(sec_idx)
+            {
+                let start = sec
+                    .stops
+                    .iter()
+                    .position(|s| s.id == anchor_pin_id)
+                    .map_or(0, |i| i + 1);
+                for st in sec.stops.iter().skip(start) {
+                    if st.id == anchor_pin_id || nav.collected_ids.contains(&st.id) {
+                        continue;
+                    }
+                    let fetch_id = if PinGuideFetcher::is_fetchable_id(&st.id) {
+                        Some(st.id.clone())
+                    } else {
+                        st.guide_pin_id
+                            .as_deref()
+                            .filter(|id| PinGuideFetcher::is_fetchable_id(id))
+                            .map(str::to_owned)
+                    };
+                    if let Some(pid) = fetch_id
+                        && !to_prefetch.iter().any(|(_, existing)| existing == &pid)
+                    {
+                        to_prefetch.push((doc.map_id, pid));
+                        if to_prefetch.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if to_prefetch.is_empty()
+            && let Some((_, pins_arc)) = self
+                .wm_pins_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(k, p)| (k.0, Arc::clone(&p.pins)))
+                .or_else(|| {
+                    self.radar_pins
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|(mid, p)| (*mid, Arc::clone(p)))
+                })
+        {
+            let map_id = self.wm_selected_map_id.load(Ordering::Acquire).max(2);
+            if let Some(anchor) = pins_arc.iter().find(|p| p.id == anchor_pin_id) {
+                let mut cands: Vec<(f64, String)> = pins_arc
+                    .iter()
+                    .filter(|p| {
+                        p.id != anchor_pin_id
+                            && !p.marked
+                            && PinGuideFetcher::is_fetchable_id(&p.id)
+                    })
+                    .filter_map(|p| {
+                        let d = (p.lng - anchor.lng).hypot(p.lat - anchor.lat);
+                        (d <= 400.0).then_some((d, p.id.clone()))
+                    })
+                    .collect();
+                cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (_, pid) in cands.into_iter().take(2) {
+                    to_prefetch.push((map_id, pid));
+                }
+            }
+        }
+        for (mid, pid) in to_prefetch {
+            let _ = self.guide_fetcher.prefetch(&pid, mid, Some(&lang));
+        }
     }
 
     fn ensure_guide_for_display(
@@ -4955,7 +6131,66 @@ impl AppState {
                     .as_deref()
                     .filter(|id| PinGuideFetcher::is_fetchable_id(id))
             });
-        let appsample_fb = self.find_nearby_appsample_guide_pin(source_pin);
+        let guide_source = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .nav_hud_guide_source
+            .clone();
+        let appsample_fb = if guide_source == "hoyolab" && hoyolab_id.is_some() {
+            None
+        } else {
+            self.find_nearby_appsample_guide_pin(source_pin)
+        };
+        if guide_source == "community" {
+            if self.guide_fetcher.has_community_source(&source_pin.id) {
+                if let Some(cached) = self.guide_fetcher.get_cached(&source_pin.id, None) {
+                    self.deliver_guide_to_targets(
+                        &display_pin.id,
+                        &source_pin.id,
+                        preview_lead.as_deref(),
+                        None,
+                        &cached,
+                    );
+                    return;
+                }
+                let disp = display_pin.id.clone();
+                let src = source_pin.id.clone();
+                let prev = preview_lead.clone();
+                let state_weak = Arc::downgrade(self);
+                let queued = self.guide_fetcher.request_community_guide(
+                    &source_pin.id,
+                    &source_pin.description,
+                    &source_pin.image_url,
+                    move |guide| {
+                        if let Some(st) = state_weak.upgrade() {
+                            st.deliver_guide_to_targets(&disp, &src, prev.as_deref(), None, &guide);
+                        }
+                    },
+                    None,
+                );
+                if queued || self.guide_fetcher.is_loading(&source_pin.id, None) {
+                    self.nav_hud.set_guide_status("loading");
+                    return;
+                }
+            } else if let Some((as_id, as_desc, as_img)) = appsample_fb.as_ref() {
+                let lead = if !source_pin.description.is_empty() {
+                    source_pin.description.as_str()
+                } else {
+                    as_desc.as_str()
+                };
+                if self.request_appsample_fallback_guide(
+                    &display_pin.id,
+                    &source_pin.id,
+                    preview_lead.as_deref(),
+                    as_id,
+                    lead,
+                    as_img,
+                ) {
+                    return;
+                }
+            }
+        }
 
         // Tier 1: HoYoLAB official point/info (either direct numeric pin or matched `guide_pin_id`).
         if let Some(hid) = hoyolab_id {
@@ -5154,7 +6389,18 @@ impl AppState {
     }
 
     pub fn broadcast_nav_mark(&self, pin: &NavPin, action: &str) -> bool {
-        if !self.server.has_active_client(10.0) {
+        if !self.server.has_active_map_client(10.0) {
+            return false;
+        }
+        // Guard cross-provider pin-ID namespace: never send a HoYoLAB numeric ID to an active
+        // AppSample/Kongying tab (or vice versa), where the web page would silently ignore it
+        // and lose the player's mark.
+        let active_prov = self.server.active_provider();
+        if (active_prov == "appsample" && !pin.id.starts_with("appsample:"))
+            || (active_prov == "kongying" && !pin.id.starts_with("kongying:"))
+            || (is_official_web_provider(&active_prov)
+                && (pin.id.starts_with("appsample:") || pin.id.starts_with("kongying:")))
+        {
             return false;
         }
         self.server.broadcast(
@@ -5675,9 +6921,14 @@ impl AppState {
             }
             self.prefetch_map_locales_for_lang(&resolved);
         }
+        if !offline_gate && self.world_map.is_open() {
+            let wm_mid = self.wm_selected_map_id.load(Ordering::Acquire).max(2);
+            self.label_catalog.prefetch_map_locale(wm_mid, Some(&resolved));
+        }
         self.refresh_last_sync_localization(&resolved);
         self.refresh_nav_hud_labels();
         self.nav_hud.set_language(Some(&resolved));
+        self.refresh_world_map_if_open();
 
         if let Some(ref tgt) = cur_target
             && !offline_gate
@@ -5714,6 +6965,7 @@ impl AppState {
             capture_visible_set: Option<bool>,
             guide_video_disabled: bool,
             guide_zoom_set: Option<String>,
+            guide_source_set: Option<String>,
             hide_mmap: bool,
         }
 
@@ -5808,6 +7060,18 @@ impl AppState {
                 plan.guide_zoom_set = Some(cfg.nav_hud_guide_zoom_mode.clone());
             }
 
+            if let Some(src_req) = req
+                .get("guide_source")
+                .or_else(|| req.get("nav_hud_guide_source"))
+                .and_then(Value::as_str)
+            {
+                let norm = src_req.trim().to_ascii_lowercase();
+                if VALID_GUIDE_SOURCES.contains(&norm.as_str()) {
+                    cfg.nav_hud_guide_source = norm.clone();
+                    plan.guide_source_set = Some(norm);
+                }
+            }
+
             if let Some(ov_req) = req.get("mmap_overlay_mode").and_then(Value::as_str) {
                 let norm = ov_req.trim().to_ascii_lowercase();
                 if VALID_MMAP_OVERLAY_MODES.contains(&norm.as_str()) {
@@ -5881,6 +7145,8 @@ impl AppState {
             "nav_hud_guide_video_enabled": cfg_clone.nav_hud_guide_video_enabled,
             "guide_zoom_mode": cfg_clone.nav_hud_guide_zoom_mode,
             "nav_hud_guide_zoom_mode": cfg_clone.nav_hud_guide_zoom_mode,
+            "guide_source": cfg_clone.nav_hud_guide_source,
+            "nav_hud_guide_source": cfg_clone.nav_hud_guide_source,
             "mmap_overlay_mode": cfg_clone.mmap_overlay_mode,
         }))
     }
@@ -5919,7 +7185,12 @@ impl AppState {
     }
 
     pub fn handle_debug_action(&self, trigger_source: &str, user_note: &str, broadcast: bool) -> Value {
-        let create_zip = trigger_source != "hotkey_debug";
+        // Keep Lazy ZIP (`create_zip: false`) when a browser client is connected so the Extension
+        // Popup's note modal can append a note before zipping. When NO browser is connected,
+        // `Alt+F12` immediately creates a ready-to-share `.zip` so standalone No-Browser users can
+        // report bugs without ever opening a browser.
+        let create_zip =
+            trigger_source != "hotkey_debug" || !self.server.has_active_map_client(10.0);
         let bundle = self
             .diagnostics
             .capture_and_create_bundle_with_zip(
@@ -5935,6 +7206,8 @@ impl AppState {
                 create_zip,
             )
             .unwrap_or_else(|e| json!({"success": false, "error": e.to_string()}));
+        self.invalidate_wm_disk_meta_cache();
+        self.refresh_world_map_if_open();
         if broadcast {
             self.server.broadcast(
                 json!({
@@ -6142,6 +7415,7 @@ impl AppState {
             "guide_video_paint_gap_ms": video_paint_gap_ms,
             "poll_waiters": self.server.active_poll_waiters(),
             "has_active_client": self.server.has_active_client(15.0),
+            "has_active_map_client": self.server.has_active_map_client(10.0),
             "radar_pins_cached": radar_pins_cached,
             "radar_active": self.is_radar_active(),
             "radar_running": radar_running,
@@ -6178,6 +7452,8 @@ impl AppState {
             None => Value::Null,
         };
 
+        let native_ui_perf = serde_json::to_value(self.world_map.perf_snapshot())
+            .unwrap_or_else(|_| json!({}));
         json!({
             "uptime_sec": self.start_instant.elapsed().as_secs(),
             "elevated_self": gh_win32::game_settings::is_process_elevated(),
@@ -6206,13 +7482,16 @@ impl AppState {
             "process_resources": process_resources,
             "tracking_perf": tracking_perf,
             "provider_and_overlays": provider_and_overlays,
+            "local_pin_store": self.local_pin_store_diag_json(),
+            "sync_journal": self.sync_journal_diag_json(),
+            "native_ui_perf": native_ui_perf,
             "previous_session": self.previous_session.clone().unwrap_or(Value::Null),
             "contended_locks": contended_locks,
             "runtime_timeline": self.event_ring.snapshot(),
         })
     }
 
-    pub fn handle_switch_hotkey(&self) {
+    pub fn handle_switch_hotkey(self: &Arc<Self>) {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
         }
@@ -6226,7 +7505,20 @@ impl AppState {
             Some(active_prov.as_str()),
             Some(&cb),
         );
+        self.handle_switch_target(target);
+    }
+
+    fn handle_switch_target(self: &Arc<Self>, target: &str) {
         if target == "no_browser" {
+            let no_browser_fallback = self
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .no_browser_fallback_enabled;
+            if no_browser_fallback {
+                self.handle_world_map_toggle_hotkey();
+                return;
+            }
             let rect = self
                 .game_state
                 .lock()
@@ -6362,6 +7654,7 @@ impl AppState {
 
         let name = self.resolve_pin_display_name(&target, &get_language());
         if self.broadcast_nav_mark(&target, "mark") {
+            self.mirror_live_pin_mark(target.map_id, &target.id, true);
             let undo_hk = self.hotkey_mgr.get_display_name("nav_undo");
             self.nav_flash(
                 "hud.flash.marked",
@@ -6370,6 +7663,12 @@ impl AppState {
                 &[("name", &name), ("undo", &undo_hk)],
             );
         } else {
+            if self.pin_source_mode() == "no_browser_local"
+                && !matches!(target.stop_kind.as_deref(), Some("waypoint" | "teleport"))
+                && self.is_locally_managed_pin(&target)
+            {
+                self.record_local_journal_op(target.map_id, &target.id, PinOpAction::Mark);
+            }
             self.nav_controller
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -6382,6 +7681,7 @@ impl AppState {
             );
         }
         self.audio.play_cue(AudioCue::PinMark, "success", false);
+        self.refresh_world_map_if_open();
         let section_pushed = self.maybe_notify_route_section_completion();
         if !section_pushed {
             self.persist_active_route_state();
@@ -6417,9 +7717,19 @@ impl AppState {
         };
         let mut web_synced = true;
         if action == "collected" {
-            web_synced = pin_opt
-                .as_ref()
-                .is_some_and(|pin| self.broadcast_nav_mark(pin, "unmark"));
+            if let Some(ref pin) = pin_opt {
+                web_synced = self.broadcast_nav_mark(pin, "unmark");
+                if web_synced {
+                    self.mirror_live_pin_mark(pin.map_id, &pin.id, false);
+                } else if self.pin_source_mode() == "no_browser_local"
+                    && self.is_locally_managed_pin(pin)
+                {
+                    self.record_local_journal_op(pin.map_id, &pin.id, PinOpAction::Unmark);
+                    web_synced = true;
+                }
+            } else {
+                web_synced = false;
+            }
         }
         let lang = get_language();
         let display = pin_opt
@@ -6462,6 +7772,7 @@ impl AppState {
             }
         }
         self.persist_active_route_state();
+        self.refresh_world_map_if_open();
         if !self.sync_active_route_progress_update() {
             self.push_lan_snapshot(true);
             self.broadcast_active_target_state(false);
@@ -6609,12 +7920,22 @@ impl AppState {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
         }
-        let (picked_pin, locked, lock_changed) = {
+        let (in_route, route_title, prev_target_id, picked_pin, locked, lock_changed) = {
             let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            let route_title = nav.active_route_doc().map(|(d, _)| d.title.clone());
+            let in_route = route_title.is_some() || nav.is_route_mode();
+            let prev_id = nav.current_target_peek().map(|p| p.id.clone());
             let had_lock = nav.locked_target_pin().map(|p| p.id.clone());
             let picked_pin = nav.lock_or_cycle_target();
             let has_lock = nav.locked_target_pin().map(|p| p.id.clone());
-            (picked_pin, has_lock.is_some(), had_lock != has_lock)
+            (
+                in_route,
+                route_title.unwrap_or_default(),
+                prev_id,
+                picked_pin,
+                has_lock.is_some(),
+                had_lock != has_lock,
+            )
         };
         let picked = picked_pin
             .as_ref()
@@ -6624,7 +7945,36 @@ impl AppState {
             self.push_lan_snapshot(true);
         }
         self.broadcast_active_target_state(false);
+        self.refresh_world_map_if_open();
         self.ensure_guide(picked_pin.as_ref());
+        if in_route {
+            let wm_hk = self.hotkey_mgr.get_display_name("world_map_toggle");
+            let stayed_same = picked_pin
+                .as_ref()
+                .map(|p| p.id.as_str())
+                == prev_target_id.as_deref();
+            if picked_pin.is_none() || stayed_same {
+                let label = if route_title.is_empty() {
+                    "Route".to_owned()
+                } else {
+                    route_title
+                };
+                self.nav_flash(
+                    "hud.flash.route_alt_e_locked",
+                    HudPalette::Warning,
+                    3.6,
+                    &[("route", &label), ("wm_hk", &wm_hk)],
+                );
+            } else if let Some(name) = picked {
+                self.nav_flash(
+                    "hud.flash.route_next_stop",
+                    HudPalette::Info,
+                    2.6,
+                    &[("name", &name), ("wm_hk", &wm_hk)],
+                );
+            }
+            return;
+        }
         match picked {
             Some(name) if locked => {
                 self.nav_flash("hud.flash.locked_target", HudPalette::Info, 2.8, &[("name", &name)]);
@@ -6650,6 +8000,7 @@ impl AppState {
             self.broadcast_target_lock_state();
             self.push_lan_snapshot(true);
             self.broadcast_active_target_state(false);
+            self.refresh_world_map_if_open();
         } else {
             // Nothing was locked: say so instead of staying silent.
             self.nav_flash("hud.flash.no_lock", HudPalette::Info, 1.8, &[]);
@@ -6678,6 +8029,7 @@ impl AppState {
                 self.broadcast_target_lock_state();
                 self.push_lan_snapshot(true);
                 self.broadcast_active_target_state(false);
+                self.refresh_world_map_if_open();
             }
             gh_core::nav_controller::DetourLockResult::NoNearbyOffRoute => {
                 self.nav_flash("hud.flash.detour_none", HudPalette::Info, 2.0, &[]);
@@ -6726,12 +8078,28 @@ impl AppState {
             return;
         };
 
-        let (has_tracker, tracker_locked) = {
-            let guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_ref() {
-                Some((tr, _)) => (true, tr.manual_floor_locked()),
+        let (has_tracker, tracker_locked) = match self.tracker.try_lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some((tr, _)) => {
+                    let locked = tr.manual_floor_locked();
+                    self.wm_last_manual_floor_locked
+                        .store(locked, Ordering::Relaxed);
+                    (true, locked)
+                }
                 None => (false, false),
+            },
+            Err(std::sync::TryLockError::WouldBlock) => {
+                (true, self.wm_last_manual_floor_locked.load(Ordering::Relaxed))
             }
+            Err(std::sync::TryLockError::Poisoned(e)) => match e.into_inner().as_ref() {
+                Some((tr, _)) => {
+                    let locked = tr.manual_floor_locked();
+                    self.wm_last_manual_floor_locked
+                        .store(locked, Ordering::Relaxed);
+                    (true, locked)
+                }
+                None => (false, false),
+            },
         };
         let was_locked = tracker_locked
             || (!has_tracker
@@ -6812,6 +8180,7 @@ impl AppState {
             None,
             true,
         );
+        self.refresh_world_map_if_open();
     }
 
     pub fn handle_route_prev_hotkey(self: &Arc<Self>) {
@@ -6883,8 +8252,14 @@ impl AppState {
         if lock_cleared {
             self.broadcast_target_lock_state();
         }
+        *self
+            .restored_route_notice_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.persist_active_route_state();
         self.push_route_state_update();
+        self.invalidate_wm_disk_meta_cache();
+        self.refresh_world_map_if_open();
         self.audio.play_cue(AudioCue::Nav, "info", false);
 
         let msg = t("hud.flash.route_stopped", &[]);
@@ -6967,6 +8342,7 @@ impl AppState {
                 }
                 self.persist_active_route_state();
                 self.push_route_state_update();
+                self.refresh_world_map_if_open();
                 self.ensure_guide(next_target.as_ref());
                 self.audio.play_cue(AudioCue::Nav, "info", false);
 
@@ -7168,9 +8544,14 @@ impl AppState {
         if let Some(ctrl) = ctrl_opt {
             ctrl.close();
         }
-        self.pin_icon_cache.stop();
-        *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.radar_pins_gen.fetch_add(1, Ordering::Release);
+        let wm_open = self.world_map.is_open();
+        if !wm_open && !self.lan_companion.is_running() {
+            self.pin_icon_cache.stop();
+        }
+        if !wm_open {
+            *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.radar_pins_gen.fetch_add(1, Ordering::Release);
+        }
         *self
             .radar_overlay_cache
             .lock()
@@ -7245,11 +8626,55 @@ impl AppState {
         drop(slot);
         self.radar_active.store(true, Ordering::Release);
 
-        // Immediately hydrate pins from any already-cached `/lan_pins` snapshot & warm coarse layer.
-        if let Some(raw_json) = self.lan_companion.latest_pins_snapshot_json()
-            && let Ok(val) = serde_json::from_str::<Value>(&raw_json)
-        {
-            self.on_lan_pins_received(&val);
+        // Immediately hydrate pins for Radar without routing stale LAN snapshots back through
+        // `on_lan_pins_received` (which would overwrite `foreign_pins_cache` & offline marks).
+        if self.pin_source_mode() == "browser_live" {
+            let active_owner = self.server.active_owner_tab_id();
+            let active_provider = self.server.active_provider();
+            if let Some(raw_json) = self.lan_companion.latest_pins_snapshot_json()
+                && let Ok(val) = serde_json::from_str::<Value>(&raw_json)
+            {
+                let snap_owner = val
+                    .get("tab_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let snap_prov = val
+                    .get("provider_id")
+                    .or_else(|| val.get("provider"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "hoyolab".to_owned());
+                let owner_ok = match (active_owner.as_deref(), snap_owner) {
+                    (Some(cur), Some(so)) => cur == so,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if owner_ok && snap_prov == active_provider {
+                    let (rmid, mut pins) = parse_radar_pins_payload(&val);
+                    if rmid > 0 {
+                        pins.truncate(MAX_CACHED_WEB_PINS_PER_MAP);
+                        self.reconcile_hydrated_radar_pins(&active_provider, rmid, &mut pins);
+                        *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((rmid, Arc::new(pins)));
+                        self.radar_pins_gen.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+        } else if self.pin_source_mode() == "no_browser_local" {
+            let last_pos = {
+                let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+                gs.last_pos.as_ref().and_then(|p| {
+                    let mid = p.get("map_id").and_then(Value::as_i64)? as i32;
+                    let lat = p.get("world_y").or_else(|| p.get("lat")).and_then(Value::as_f64)?;
+                    let lng = p.get("world_x").or_else(|| p.get("lng")).and_then(Value::as_f64)?;
+                    Some((mid, lat, lng))
+                })
+            };
+            if let Some((mid, lat, lng)) = last_pos {
+                let _ = self.refresh_local_pins_from_loaded_index(mid, lat, lng);
+            }
         }
         let cur_mid = self
             .game_state
@@ -7417,7 +8842,7 @@ impl AppState {
                 received_at: Instant::now(),
             });
         }
-        if !self.radar_active.load(Ordering::Acquire) {
+        if !self.radar_active.load(Ordering::Acquire) && !self.world_map.is_open() {
             return;
         }
         let mut pins_guard = self.radar_pins.lock().unwrap_or_else(|e| e.into_inner());
@@ -7444,11 +8869,913 @@ impl AppState {
             }
             *pins_arc = Arc::new(updated);
             self.radar_pins_gen.fetch_add(1, Ordering::Release);
+            self.refresh_world_map_if_open();
         }
     }
 
+    /// Synchronizes the active owner HoYoLAB Web Map tab's enabled pin filter IDs into
+    /// `live_web_filters` with strict multi-tab, multi-provider, and per-map isolation.
+    ///
+    /// Guards:
+    /// 1. Rejects payloads whose `_active_owner_tab_id` / `tab_id` disagrees with the server's
+    ///    authoritative `active_owner_tab_id()` (prevents background/stale tab races).
+    /// 2. Accepts ONLY `"hoyolab"` matching the server's `active_provider()` (never mixes
+    ///    AppSample/Kongying category IDs into HoYoLAB label filters).
+    /// 3. Scopes filter sets per `map_id` and resets the entire map table whenever ownership
+    ///    changes to a different tab or provider.
+    pub fn sync_live_web_filters_from_payload(
+        &self,
+        payload: &Value,
+        allow_categories_fallback: bool,
+    ) -> bool {
+        let Some(obj) = payload.as_object() else {
+            return false;
+        };
+        let active_owner = self.server.active_owner_tab_id();
+        let payload_owner = obj
+            .get("_active_owner_tab_id")
+            .or_else(|| obj.get("tab_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(cur_owner), Some(p_owner)) = (active_owner.as_deref(), payload_owner)
+            && p_owner != cur_owner
+        {
+            return false;
+        }
+        let eff_owner = payload_owner
+            .map(str::to_owned)
+            .or(active_owner);
+
+        let server_provider = self.server.active_provider();
+        let payload_provider = obj
+            .get("_active_provider")
+            .or_else(|| obj.get("provider_id"))
+            .or_else(|| obj.get("provider"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| server_provider.clone());
+        if payload_provider != server_provider {
+            return false;
+        }
+
+        let map_id = json_i64(obj.get("map_id")).unwrap_or(0) as i32;
+        if !LocalCatalogManager::is_allowed_map_id(map_id) {
+            return false;
+        }
+
+        if !is_official_web_provider(&server_provider) {
+            if !allow_categories_fallback {
+                return false;
+            }
+            let has_cats = obj.get("categories").and_then(Value::as_array).is_some();
+            let has_pins = obj.get("pins").and_then(Value::as_array).is_some();
+            if !has_cats && !has_pins {
+                return false;
+            }
+            let (_, parsed_pins) = parse_radar_pins_payload(payload);
+            let meta = ForeignWebMapMeta::from_payload(obj, &parsed_pins);
+            let filter_sig = obj
+                .get("filter_sig")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            filter_sig.hash(&mut h);
+            for c in &meta.categories {
+                c.name.hash(&mut h);
+                c.total_count.hash(&mut h);
+            }
+            meta.explicitly_empty.hash(&mut h);
+            let new_hash = h.finish();
+
+            let mut guard = self
+                .live_web_filters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let same_scope = guard.as_ref().is_some_and(|st| {
+                st.provider == server_provider
+                    && (st.owner_tab_id == eff_owner || eff_owner.is_none())
+            });
+            let is_new_scope = !same_scope;
+            let st = if same_scope {
+                let existing = guard.as_mut().expect("checked above");
+                if existing.owner_tab_id.is_none() && eff_owner.is_some() {
+                    existing.owner_tab_id = eff_owner;
+                }
+                existing
+            } else {
+                *guard = Some(LiveWebFilterState {
+                    owner_tab_id: eff_owner,
+                    provider: server_provider.clone(),
+                    filters_by_map: std::collections::HashMap::new(),
+                    web_filter_hash_by_map: std::collections::HashMap::new(),
+                    local_override_by_map: std::collections::HashMap::new(),
+                    foreign_meta_by_map: std::collections::HashMap::new(),
+                    active_area_id: None,
+                    last_active_map_id: Some(map_id),
+                    updated_at: Instant::now(),
+                });
+                guard.as_mut().expect("just inserted")
+            };
+            st.last_active_map_id = Some(map_id);
+            st.updated_at = Instant::now();
+            let web_hash_changed =
+                st.web_filter_hash_by_map.get(&map_id).copied() != Some(new_hash);
+            st.web_filter_hash_by_map.insert(map_id, new_hash);
+            let is_first_for_map = is_new_scope || !st.foreign_meta_by_map.contains_key(&map_id);
+            let mut changed = st.foreign_meta_by_map.get(&map_id) != Some(&meta);
+            if !is_first_for_map && web_hash_changed && st.local_override_by_map.remove(&map_id).is_some() {
+                changed = true;
+            }
+            let has_foreign_pins = !meta.explicitly_empty && !parsed_pins.is_empty();
+            st.foreign_meta_by_map.insert(map_id, meta);
+            drop(guard);
+            if is_new_scope || web_hash_changed {
+                self.local_filters_edited_offline
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&map_id);
+                if has_foreign_pins {
+                    let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                    if f.explicitly_cleared_maps.remove(&map_id) {
+                        let _ = f.save_atomic(&self.paths.local_filters_path());
+                    }
+                }
+            }
+            return changed;
+        }
+
+        let parsed_labels: Option<std::collections::BTreeSet<u32>> =
+            if let Some(arr) = obj.get("active_label_ids").and_then(Value::as_array) {
+                let set = arr
+                    .iter()
+                    .take(512)
+                    .filter_map(|v| {
+                        let n = json_i64(Some(v)).filter(|&x| x > 0)?;
+                        u32::try_from(n).ok()
+                    })
+                    .collect();
+                Some(set)
+            } else if allow_categories_fallback
+                && let Some(cats) = obj.get("categories").and_then(Value::as_array)
+            {
+                let set: std::collections::BTreeSet<u32> = cats
+                    .iter()
+                    .take(512)
+                    .filter_map(|c| {
+                        let id = json_i64(c.get("id")).filter(|&x| x > 0)?;
+                        u32::try_from(id).ok()
+                    })
+                    .collect();
+                let pins_explicitly_empty = obj
+                    .get("pins")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty);
+                if !set.is_empty() || pins_explicitly_empty {
+                    Some(set)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let Some(labels) = parsed_labels else {
+            return false;
+        };
+
+        let parsed_area_id = if map_id == 2 {
+            json_i64(obj.get("active_area_id"))
+                .filter(|&a| a >= 0 && a <= i64::from(u16::MAX))
+                .map(|a| a as i32)
+        } else {
+            None
+        };
+
+        let (changed, active_web_change) = self.apply_live_web_filters(
+            eff_owner,
+            &server_provider,
+            map_id,
+            labels.clone(),
+            parsed_area_id,
+        );
+        let is_overridden = self.is_hoyolab_live_filter_overridden(map_id);
+        if let Some(aid) = parsed_area_id
+            && map_id == 2
+            && !is_overridden
+        {
+            self.wm_selected_area_id.store(aid, Ordering::Release);
+        }
+        if !labels.is_empty() {
+            // Keep offline local_filters synced to the active HoYoLAB Web Map unless this map
+            // was manually edited in App Map (until the user actively changes Web Map filters
+            // or clicks [Pull from Web]).
+            let persisted = {
+                let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                if active_web_change
+                    || (!is_overridden
+                        && !f.user_edited_maps.contains(&map_id)
+                        && !f.explicitly_cleared_maps.contains(&map_id))
+                {
+                    match f.set_web_synced_labels(map_id, labels) {
+                        Ok(true) => {
+                            let _ = f.save_atomic(&self.paths.local_filters_path());
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            };
+            if persisted {
+                self.local_pin_feed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .filter_gen += 1;
+            }
+        }
+        changed
+    }
+
+    fn apply_live_web_filters(
+        &self,
+        owner_tab_id: Option<String>,
+        provider: &str,
+        map_id: i32,
+        labels: std::collections::BTreeSet<u32>,
+        area_id: Option<i32>,
+    ) -> (bool, bool) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        labels.hash(&mut h);
+        let new_hash = h.finish();
+        // Read offline-edit state before locking `live_web_filters` to keep lock ordering flat.
+        let has_offline_edit = is_official_web_provider(provider)
+            && self
+                .local_filters_edited_offline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&map_id);
+        let local_cur_opt = has_offline_edit.then(|| {
+            self.local_filters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .effective_active_labels(map_id)
+        });
+        let mut consume_offline = false;
+        let (changed, active_web_change) = {
+            let mut guard = self
+                .live_web_filters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let same_scope = guard.as_ref().is_some_and(|st| {
+                st.provider == provider
+                    && (st.owner_tab_id == owner_tab_id || owner_tab_id.is_none())
+            });
+            let is_new_scope = !same_scope;
+            let st = if same_scope {
+                let existing = guard.as_mut().expect("checked above");
+                if existing.owner_tab_id.is_none() && owner_tab_id.is_some() {
+                    existing.owner_tab_id = owner_tab_id;
+                }
+                existing
+            } else {
+                *guard = Some(LiveWebFilterState {
+                    owner_tab_id,
+                    provider: provider.to_owned(),
+                    filters_by_map: std::collections::HashMap::new(),
+                    web_filter_hash_by_map: std::collections::HashMap::new(),
+                    local_override_by_map: std::collections::HashMap::new(),
+                    foreign_meta_by_map: std::collections::HashMap::new(),
+                    active_area_id: None,
+                    last_active_map_id: Some(map_id),
+                    updated_at: Instant::now(),
+                });
+                guard.as_mut().expect("just inserted")
+            };
+            st.last_active_map_id = Some(map_id);
+            st.updated_at = Instant::now();
+            let web_hash_changed = st.web_filter_hash_by_map.get(&map_id).copied() != Some(new_hash);
+            st.web_filter_hash_by_map.insert(map_id, new_hash);
+            let is_first_for_map = is_new_scope || !st.filters_by_map.contains_key(&map_id);
+            let mut preserved_local = false;
+            if is_first_for_map && is_official_web_provider(provider) && has_offline_edit {
+                consume_offline = true;
+                if let Some(local_cur) = local_cur_opt
+                    && !local_cur.is_empty()
+                    && local_cur != labels
+                {
+                    st.local_override_by_map.insert(map_id, local_cur);
+                    preserved_local = true;
+                }
+            }
+            if !preserved_local && !is_first_for_map && web_hash_changed {
+                st.local_override_by_map.remove(&map_id);
+            }
+            let prev = st.filters_by_map.get(&map_id);
+            let mut changed = prev != Some(&labels) || preserved_local;
+            if map_id == 2
+                && area_id.is_some()
+                && st.active_area_id != area_id
+            {
+                st.active_area_id = area_id;
+                changed = true;
+            }
+            let active_web_change =
+                is_official_web_provider(provider) && !is_first_for_map && web_hash_changed;
+            st.filters_by_map.insert(map_id, labels);
+            (changed, active_web_change)
+        };
+        if consume_offline {
+            self.local_filters_edited_offline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&map_id);
+        }
+        (changed, active_web_change)
+    }
+
+    /// Returns whether the active HoYoLAB live filter set for `map_id` is currently overridden by
+    /// an App Map edit (either made live or preserved across reconnect).
+    pub fn is_hoyolab_live_filter_overridden(&self, map_id: i32) -> bool {
+        let cur_prov = self.server.active_provider();
+        if self.pin_source_mode() != "browser_live" || !is_official_web_provider(&cur_prov) {
+            return false;
+        }
+        self.is_live_web_filter_overridden(map_id)
+    }
+
+    /// Returns whether ANY active live Web Map provider (`hoyolab`, `miyoushe`, `appsample`,
+    /// `kongying`) is currently overridden by an explicit App Map filter edit for `map_id`.
+    pub fn is_live_web_filter_overridden(&self, map_id: i32) -> bool {
+        if self.pin_source_mode() != "browser_live" {
+            return false;
+        }
+        let cur_prov = self.server.active_provider();
+        let active_owner = self.server.active_owner_tab_id();
+        let guard = self
+            .live_web_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_ref() else {
+            return false;
+        };
+        if st.provider != cur_prov {
+            return false;
+        }
+        if let Some(ref cur_owner) = active_owner
+            && st.owner_tab_id.as_deref() != Some(cur_owner.as_str())
+        {
+            return false;
+        }
+        st.local_override_by_map.contains_key(&map_id)
+    }
+
+    pub fn active_foreign_web_meta(&self, map_id: i32) -> Option<ForeignWebMapMeta> {
+        if self.pin_source_mode() != "browser_live" {
+            return None;
+        }
+        let cur_prov = self.server.active_provider();
+        if is_official_web_provider(&cur_prov) {
+            return None;
+        }
+        let active_owner = self.server.active_owner_tab_id();
+        let guard = self
+            .live_web_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let st = guard.as_ref()?;
+        if st.provider != cur_prov {
+            return None;
+        }
+        if let Some(ref cur_owner) = active_owner
+            && st.owner_tab_id.as_deref() != Some(cur_owner.as_str())
+        {
+            return None;
+        }
+        st.foreign_meta_by_map.get(&map_id).cloned()
+    }
+
+    fn set_live_web_filter_override(&self, map_id: i32, labels: std::collections::BTreeSet<u32>) {
+        let cur_prov = self.server.active_provider();
+        if cur_prov.is_empty() {
+            return;
+        }
+        let active_owner = self.server.active_owner_tab_id();
+        let mut guard = self
+            .live_web_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let same_scope = guard.as_ref().is_some_and(|st| {
+            st.provider == cur_prov
+                && (active_owner.is_none() || st.owner_tab_id == active_owner)
+        });
+        let st = if same_scope {
+            guard.as_mut().expect("checked above")
+        } else {
+            *guard = Some(LiveWebFilterState {
+                owner_tab_id: active_owner,
+                provider: cur_prov,
+                filters_by_map: std::collections::HashMap::new(),
+                web_filter_hash_by_map: std::collections::HashMap::new(),
+                local_override_by_map: std::collections::HashMap::new(),
+                foreign_meta_by_map: std::collections::HashMap::new(),
+                active_area_id: None,
+                last_active_map_id: Some(map_id),
+                updated_at: Instant::now(),
+            });
+            guard.as_mut().expect("just inserted")
+        };
+        st.local_override_by_map.insert(map_id, labels);
+        st.updated_at = Instant::now();
+    }
+
+    /// Returns the active owner HoYoLAB Web Map's synced Teyvat `area_id` (0 = All Teyvat).
+    pub fn active_hoyolab_live_area_id(&self, map_id: i32) -> Option<i32> {
+        let cur_prov = self.server.active_provider();
+        if map_id != 2
+            || self.pin_source_mode() != "browser_live"
+            || !is_official_web_provider(&cur_prov)
+        {
+            return None;
+        }
+        let active_owner = self.server.active_owner_tab_id();
+        let guard = self
+            .live_web_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let st = guard.as_ref()?;
+        if st.provider != cur_prov || st.local_override_by_map.contains_key(&map_id) {
+            return None;
+        }
+        if let Some(ref cur_owner) = active_owner
+            && st.owner_tab_id.as_deref() != Some(cur_owner.as_str())
+        {
+            return None;
+        }
+        st.active_area_id
+    }
+
+    /// Returns the active owner HoYoLAB Web Map's synced filter set for `map_id` (preferring any
+    /// App Map local override until the Web Map itself changes its own filter selection).
+    pub fn active_hoyolab_live_filters(
+        &self,
+        map_id: i32,
+    ) -> Option<std::collections::BTreeSet<u32>> {
+        if self.pin_source_mode() != "browser_live" {
+            return None;
+        }
+        let cur_prov = self.server.active_provider();
+        if !is_official_web_provider(&cur_prov) {
+            return None;
+        }
+        let active_owner = self.server.active_owner_tab_id();
+        let guard = self
+            .live_web_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let st = guard.as_ref()?;
+        if st.provider != cur_prov {
+            return None;
+        }
+        if let Some(ref cur_owner) = active_owner
+            && st.owner_tab_id.as_deref() != Some(cur_owner.as_str())
+        {
+            return None;
+        }
+        if let Some(ov) = st.local_override_by_map.get(&map_id) {
+            return Some(ov.clone());
+        }
+        st.filters_by_map.get(&map_id).cloned()
+    }
+
+    pub fn clear_live_web_filters(&self) {
+        *self
+            .live_web_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Clears stale tab-scoped live filters & radar pins whenever multi-tab ownership shifts to
+    /// a different browser tab or when the active owner tab closes, preventing cross-tab leaks.
+    pub fn on_active_owner_changed(&self, owner_tab_id: Option<&str>, provider_id: &str) {
+        let should_clear = {
+            let guard = self
+                .live_web_filters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().is_some_and(|st| {
+                st.owner_tab_id.as_deref() != owner_tab_id || st.provider != provider_id
+            })
+        };
+        if should_clear {
+            self.clear_live_web_filters();
+        }
+        if should_clear || owner_tab_id.is_none() {
+            self.lan_companion.clear_pins_snapshot();
+        }
+        // Drop previous tab's cached radar pins so switching between two map tabs never renders
+        // stale pins from the inactive tab while the newly active tab pushes its snapshot.
+        let cleared_pins = {
+            let mut rp = self.radar_pins.lock().unwrap_or_else(|e| e.into_inner());
+            rp.take().is_some()
+        };
+        if cleared_pins {
+            self.radar_pins_gen.fetch_add(1, Ordering::Release);
+        }
+        if should_clear || cleared_pins {
+            self.refresh_world_map_if_open();
+        }
+        if owner_tab_id.is_none() && !self.server.has_active_map_client(10.0) {
+            self.stop_guide_video(true, !self.nav_hud.is_guide_open());
+            if self.pin_source_mode() == "browser_disconnected" {
+                self.nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_pins(Vec::new(), true, None);
+            } else {
+                let last_pos = {
+                    let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+                    gs.last_pos.as_ref().and_then(|p| {
+                        let mid = p.get("map_id").and_then(Value::as_i64)? as i32;
+                        let lat = p
+                            .get("world_y")
+                            .or_else(|| p.get("lat"))
+                            .and_then(Value::as_f64)?;
+                        let lng = p
+                            .get("world_x")
+                            .or_else(|| p.get("lng"))
+                            .and_then(Value::as_f64)?;
+                        Some((mid, lat, lng))
+                    })
+                };
+                if let Some((mid, lat, lng)) = last_pos {
+                    self.local_pin_feed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .filter_gen += 1;
+                    let _ = self.refresh_local_pins_from_loaded_index(mid, lat, lng);
+                }
+            }
+            self.refresh_world_map_if_open();
+        }
+    }
+
+    fn persist_foreign_pins_cache(&self) {
+        let path = self.paths.cache_dir.join(FOREIGN_PINS_CACHE_FILENAME);
+        let Some(bytes) = self
+            .foreign_pins_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .serialize_bounded()
+        else {
+            return;
+        };
+        if cfg!(test) || gh_win32::virtual_desktop::active().is_some() {
+            let _ = create_dir_all_no_reparse(&self.paths.cache_dir);
+            let _ = gh_core::atomic_io::write_bytes_atomic(&path, &bytes);
+            return;
+        }
+        let handle = {
+            let mut g = self
+                .foreign_pins_writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let writer = g.get_or_insert_with(|| {
+                SyncJournalAsyncWriter::new_with_options(path, "gh-web-pins-save", false)
+            });
+            writer.handle()
+        };
+        handle.schedule(bytes);
+    }
+
+    pub fn flush_foreign_pins_cache_sync(&self) {
+        let path = self.paths.cache_dir.join(FOREIGN_PINS_CACHE_FILENAME);
+        let Some(bytes) = self
+            .foreign_pins_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .serialize_bounded()
+        else {
+            return;
+        };
+        let existing = self
+            .foreign_pins_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(SyncJournalAsyncWriter::handle);
+        if let Some(handle) = existing {
+            let _ = handle.flush_bytes_sync(bytes);
+            return;
+        }
+        let _ = create_dir_all_no_reparse(&self.paths.cache_dir);
+        let _ = gh_core::atomic_io::write_bytes_atomic(&path, &bytes);
+    }
+
+    fn build_lan_pins_snapshot_json(map_id: i32, radar_vec: &[RadarPin]) -> Value {
+        let mut names: Vec<String> = Vec::new();
+        let mut name_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut icon_urls: Vec<String> = Vec::new();
+        let mut icon_idx: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        let mut cat_map: std::collections::HashMap<i32, (String, usize, Option<String>)> =
+            std::collections::HashMap::new();
+        let mut lan_rows: Vec<Value> = Vec::with_capacity(radar_vec.len());
+        for rp in radar_vec {
+            let n_idx = if let Some(&idx) = name_idx.get(&rp.category) {
+                idx
+            } else {
+                let idx = names.len();
+                names.push(rp.category.clone());
+                name_idx.insert(rp.category.clone(), idx);
+                idx
+            };
+            let i_idx: i64 = match rp
+                .icon_url
+                .as_deref()
+                .filter(|u| u.starts_with("https://"))
+            {
+                Some(url) => {
+                    if let Some(&idx) = icon_idx.get(url) {
+                        idx
+                    } else {
+                        let idx = icon_urls.len() as i64;
+                        icon_urls.push(url.to_owned());
+                        icon_idx.insert(url.to_owned(), idx);
+                        idx
+                    }
+                }
+                None => -1,
+            };
+            let entry = cat_map.entry(rp.label_id).or_insert_with(|| {
+                let cname = if rp.category.is_empty() {
+                    rp.label_id.to_string()
+                } else {
+                    rp.category.clone()
+                };
+                (cname, 0, None)
+            });
+            entry.1 += 1;
+            if entry.2.is_none()
+                && let Some(ref url) = rp.icon_url
+                && url.starts_with("https://")
+            {
+                entry.2 = Some(url.clone());
+            }
+            let floor_val = match rp.floor_id.as_deref() {
+                Some(f) if !f.is_empty() => Value::String(f.to_owned()),
+                _ => Value::Null,
+            };
+            lan_rows.push(json!([
+                rp.id,
+                rp.lat,
+                rp.lng,
+                rp.label_id,
+                floor_val,
+                i32::from(rp.marked),
+                n_idx,
+                i32::from(rp.is_underground),
+                rp.icon_sign,
+                rp.z_level,
+                i_idx,
+            ]));
+        }
+        let mut cats_vec: Vec<(i32, String, usize, Option<String>)> = cat_map
+            .into_iter()
+            .map(|(id, (name, count, icon_url))| (id, name, count, icon_url))
+            .collect();
+        cats_vec.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        let categories: Vec<Value> = cats_vec
+            .into_iter()
+            .map(|(id, name, count, icon_url)| {
+                let mut obj = Map::new();
+                obj.insert("id".to_owned(), json!(id));
+                obj.insert("name".to_owned(), json!(name));
+                obj.insert("count".to_owned(), json!(count));
+                if let Some(u) = icon_url {
+                    obj.insert("icon_url".to_owned(), json!(u));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        json!({
+            "map_id": map_id,
+            "names": names,
+            "icon_urls": icon_urls,
+            "categories": categories,
+            "pins": lan_rows,
+        })
+    }
+
+    fn apply_journal_marks_to_cached_pins(&self, prov: &str, map_id: i32, pins: &mut [RadarPin]) {
+        let (has_baseline, marked_set, pending_ov) = {
+            let mut j = self.sync_journal.lock().unwrap_or_else(|e| e.into_inner());
+            let acct = j.account_for_provider(prov);
+            let has_match = acct.provider.as_str() == prov;
+            let has_base = has_match && j.has_baseline_for(&acct, map_id);
+            let (m_str, _) = j.effective_marked_arcs(&acct, map_id);
+            let pend = j.pending_pin_overrides(&acct, map_id);
+            (has_base, m_str, pend)
+        };
+        for p in pins.iter_mut() {
+            if has_baseline {
+                p.marked = marked_set.contains(&p.id);
+            } else if let Some(&ov) = pending_ov.get(&p.id) {
+                p.marked = ov;
+            } else if marked_set.contains(&p.id) {
+                p.marked = true;
+            }
+        }
+    }
+
+    fn reconcile_hydrated_radar_pins(&self, provider: &str, map_id: i32, pins: &mut [RadarPin]) {
+        {
+            let cov_guard = self
+                .radar_nearby_coverage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cov) = *cov_guard
+                && cov.map_id == map_id
+                && cov.received_at.elapsed() <= RADAR_NEARBY_COVERAGE_TTL
+            {
+                let inside_r = cov.radius * RADAR_NEARBY_COVERAGE_INSIDE_FACTOR;
+                for p in pins.iter_mut() {
+                    if !p.marked
+                        && (p.lat - cov.lat).hypot(p.lng - cov.lng) <= inside_r
+                        && !cov.live_ids.contains(&p.id)
+                    {
+                        p.marked = true;
+                    }
+                }
+            }
+        }
+        let nav_collected = {
+            let nav = self
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            nav.collected_ids.clone()
+        };
+        let pending_ov = {
+            let j = self.sync_journal.lock().unwrap_or_else(|e| e.into_inner());
+            let acct = j.account_for_provider(provider);
+            j.pending_pin_overrides(&acct, map_id)
+        };
+        for p in pins.iter_mut() {
+            if let Some(&ov) = pending_ov.get(&p.id) {
+                p.marked = ov;
+            } else if nav_collected.contains(&p.id) {
+                p.marked = true;
+            }
+        }
+    }
+
+    fn resolve_offline_foreign_provider(&self, map_id: i32) -> Option<String> {
+        if self.pin_source_mode() != "no_browser_local" {
+            return None;
+        }
+        if self
+            .local_filters_edited_offline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&map_id)
+        {
+            return None;
+        }
+        if self
+            .local_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .explicitly_cleared_maps
+            .contains(&map_id)
+        {
+            return None;
+        }
+        let sync_provider = self
+            .sync_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_account()
+            .provider
+            .as_str()
+            .to_owned();
+        let cache = self
+            .foreign_pins_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let last = cache.last_provider.as_str();
+        if !last.is_empty()
+            && !is_official_web_provider(last)
+            && cache.pins_for_provider_map(last, map_id).is_some()
+        {
+            return Some(last.to_owned());
+        }
+        if !is_official_web_provider(&sync_provider)
+            && sync_provider != "offline"
+            && cache.pins_for_provider_map(&sync_provider, map_id).is_some()
+        {
+            return Some(sync_provider);
+        }
+        None
+    }
+
+    fn cached_web_pins_with_marks(
+        &self,
+        map_id: i32,
+        allow_official: bool,
+    ) -> Option<(String, Vec<RadarPin>)> {
+        let preferred_provider = {
+            let j = self.sync_journal.lock().unwrap_or_else(|e| e.into_inner());
+            j.active_account().provider.as_str().to_owned()
+        };
+        let (prov, mut pins) = self
+            .foreign_pins_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pins_for_map(map_id, Some(&preferred_provider), allow_official)?;
+        self.apply_journal_marks_to_cached_pins(&prov, map_id, &mut pins);
+        Some((prov, pins))
+    }
+
+    fn cached_web_pins_for_provider_with_marks(
+        &self,
+        provider: &str,
+        map_id: i32,
+    ) -> Option<(Vec<RadarPin>, Option<ForeignWebMapMeta>)> {
+        let (mut pins, meta) = self
+            .foreign_pins_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pins_for_provider_map(provider, map_id)?;
+        let before_marked: Vec<(String, bool)> = pins
+            .iter()
+            .map(|p| (p.category.trim().to_owned(), p.marked))
+            .collect();
+        self.apply_journal_marks_to_cached_pins(provider, map_id, &mut pins);
+        let adjusted_meta = meta.map(|mut m| {
+            let mut total_delta: i64 = 0;
+            let mut cat_deltas: std::collections::HashMap<&str, i64> =
+                std::collections::HashMap::new();
+            for ((cat, was), p) in before_marked.iter().zip(pins.iter()) {
+                if *was != p.marked {
+                    let d = if p.marked { 1i64 } else { -1i64 };
+                    total_delta += d;
+                    if !cat.is_empty() {
+                        *cat_deltas.entry(cat.as_str()).or_insert(0) += d;
+                    }
+                }
+            }
+            if total_delta != 0 {
+                m.marked_visible = (i64::from(m.marked_visible) + total_delta)
+                    .clamp(0, i64::from(m.total_visible)) as u32;
+                for c in &mut m.categories {
+                    if let Some(&cd) = cat_deltas.get(c.name.as_str()) {
+                        c.collected_count = (i64::from(c.collected_count) + cd)
+                            .clamp(0, i64::from(c.total_count)) as u32;
+                    }
+                }
+            }
+            m
+        });
+        Some((pins, adjusted_meta))
+    }
+
     pub fn on_lan_pins_received(&self, payload: &Value) {
+        let active_owner = self.server.active_owner_tab_id();
+        let payload_owner = payload
+            .get("_active_owner_tab_id")
+            .or_else(|| payload.get("tab_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(cur_owner), Some(p_owner)) = (active_owner.as_deref(), payload_owner)
+            && p_owner != cur_owner
+        {
+            return;
+        }
+        let server_provider = self.server.active_provider();
+        let payload_provider = payload
+            .get("_active_provider")
+            .or_else(|| payload.get("provider_id"))
+            .or_else(|| payload.get("provider"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| server_provider.clone());
+        if active_owner.is_some() && payload_provider != server_provider {
+            return;
+        }
+        // Always capture the active Web Map tab's enabled filters / foreign metadata even when
+        // Radar and World Map are closed, so opening World Map immediately mirrors Web Map!
+        let live_filters_changed = self.sync_live_web_filters_from_payload(payload, true);
+        let is_foreign_provider = !is_official_web_provider(&payload_provider);
         let radar_on = self.radar_active.load(Ordering::Acquire);
+        let keep_pin_cache = radar_on || self.world_map.is_open();
         let has_collected = {
             let nav = self
                 .nav_controller
@@ -7456,14 +9783,21 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner());
             !nav.collected_ids.is_empty()
         };
-        if !radar_on && !has_collected {
+        let has_pins_array = payload
+            .get("pins")
+            .and_then(Value::as_array)
+            .is_some();
+        if !keep_pin_cache && !has_collected && !is_foreign_provider && !has_pins_array {
             return;
         }
         let (map_id, mut pins) = parse_radar_pins_payload(payload);
         if map_id <= 0 {
+            if live_filters_changed {
+                self.refresh_world_map_if_open();
+            }
             return;
         }
-        pins.truncate(10_000);
+        pins.truncate(MAX_CACHED_WEB_PINS_PER_MAP);
         {
             let cov_guard = self
                 .radar_nearby_coverage
@@ -7484,6 +9818,24 @@ impl AppState {
                 }
             }
         }
+        let foreign_meta = is_foreign_provider
+            .then(|| payload.as_object().map(|obj| ForeignWebMapMeta::from_payload(obj, &pins)))
+            .flatten();
+        let persisted_cache_changed = {
+            let mut cache = self
+                .foreign_pins_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.update_provider_map_with_meta(&payload_provider, map_id, pins.clone(), foreign_meta)
+        };
+        if persisted_cache_changed {
+            self.foreign_pins_cache_gen.fetch_add(1, Ordering::Release);
+            self.local_pin_feed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .filter_gen += 1;
+            self.persist_foreign_pins_cache();
+        }
         let any_unmarked = {
             let mut nav = self
                 .nav_controller
@@ -7491,10 +9843,12 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner());
             nav.reconcile_web_pin_states(pins.iter().map(|p| (p.id.as_str(), p.marked)))
         };
-        if radar_on {
+        let mut refresh_wm = live_filters_changed;
+        if keep_pin_cache {
             *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((map_id, Arc::new(pins)));
             self.radar_pins_gen.fetch_add(1, Ordering::Release);
+            refresh_wm = true;
         }
         if any_unmarked {
             self.persist_active_route_state();
@@ -7502,7 +9856,5188 @@ impl AppState {
                 self.push_lan_snapshot(true);
                 self.broadcast_active_target_state(false);
             }
+            refresh_wm = true;
         }
+        if refresh_wm {
+            self.refresh_world_map_if_open();
+        }
+    }
+
+    fn current_epoch_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    pub fn pin_source_mode(&self) -> &'static str {
+        if self.server.has_active_map_client(10.0) {
+            "browser_live"
+        } else if self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .no_browser_fallback_enabled
+        {
+            "no_browser_local"
+        } else {
+            "browser_disconnected"
+        }
+    }
+
+    pub fn local_pin_store_diag_json(&self) -> Value {
+        let mut cat = self.local_catalog.diagnostics_summary();
+        let active_counts = self
+            .local_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_counts_summary();
+        if let Some(m) = cat.as_object_mut() {
+            m.insert("mode".to_owned(), Value::String(self.pin_source_mode().to_owned()));
+            m.insert("active_filters_by_map".to_owned(), json!(active_counts));
+        }
+        cat
+    }
+
+    pub fn sync_journal_diag_json(&self) -> Value {
+        let now_ms = Self::current_epoch_ms();
+        self.sync_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .diagnostics_summary(now_ms)
+    }
+
+    pub fn local_sync_status_json(&self) -> Value {
+        let now_ms = Self::current_epoch_ms();
+        let journal = self
+            .sync_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .diagnostics_summary(now_ms);
+        let active_counts = self
+            .local_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_counts_summary();
+        json!({
+            "mode": self.pin_source_mode(),
+            "active_provider": journal["active_provider"],
+            "account_hash_present": journal["account_hash_present"],
+            "pending_ops": journal["pending_ops"],
+            "conflicts": journal["conflicts"],
+            "flush_policy": journal["flush_policy"],
+            "active_filters_by_map": active_counts,
+            "catalog": self.local_catalog.diagnostics_summary(),
+        })
+    }
+
+    pub fn is_locally_managed_pin(&self, pin: &NavPin) -> bool {
+        if self
+            .sync_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .knows_pin(pin.map_id, &pin.id)
+        {
+            return true;
+        }
+        if self
+            .foreign_pins_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .find_pin(pin.map_id, &pin.id)
+            .is_some()
+        {
+            return true;
+        }
+        pin.id.parse::<u64>().ok().is_some_and(|pid| {
+            self.local_catalog
+                .get_loaded_index(pin.map_id)
+                .is_some_and(|idx| idx.get_by_id(pid).is_some())
+        })
+    }
+
+    fn update_live_foreign_meta_mark(&self, map_id: i32, cat_name: &str, marked: bool) {
+        if let Some(ref mut st) = *self
+            .live_web_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            && !is_official_web_provider(&st.provider)
+            && let Some(meta) = st.foreign_meta_by_map.get_mut(&map_id)
+        {
+            if marked {
+                meta.marked_visible =
+                    meta.marked_visible.saturating_add(1).min(meta.total_visible);
+            } else {
+                meta.marked_visible = meta.marked_visible.saturating_sub(1);
+            }
+            if !cat_name.is_empty()
+                && let Some(cat) = meta.categories.iter_mut().find(|c| c.name == cat_name)
+            {
+                if marked {
+                    cat.collected_count =
+                        cat.collected_count.saturating_add(1).min(cat.total_count);
+                } else {
+                    cat.collected_count = cat.collected_count.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn set_radar_pin_marked(&self, map_id: i32, pin_id: &str, marked: bool) -> Option<String> {
+        if !self.radar_active.load(Ordering::Acquire) && !self.world_map.is_open() {
+            return None;
+        }
+        let mut pins_guard = self.radar_pins.lock().unwrap_or_else(|e| e.into_inner());
+        let (cached_map_id, pins_arc) = pins_guard.as_mut()?;
+        if *cached_map_id != map_id {
+            return None;
+        }
+        let mut flipped_cat: Option<String> = None;
+        if let Some(pos) = pins_arc.iter().position(|p| p.id == pin_id && p.marked != marked) {
+            let mut updated = (**pins_arc).clone();
+            updated[pos].marked = marked;
+            flipped_cat = Some(updated[pos].category.trim().to_owned());
+            *pins_arc = Arc::new(updated);
+            self.radar_pins_gen.fetch_add(1, Ordering::Release);
+        }
+        flipped_cat
+    }
+
+    fn persist_sync_journal_bytes_sync(&self, encoded: Vec<u8>) -> CoreResult<()> {
+        if gh_win32::virtual_desktop::active().is_some() || cfg!(test) {
+            let existing = self
+                .sync_journal_writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(SyncJournalAsyncWriter::handle);
+            if let Some(handle) = existing {
+                return handle.flush_bytes_sync(encoded);
+            }
+            return SyncJournalStore::write_serialized_atomic(
+                &self.paths.sync_journal_path(),
+                &encoded,
+                true,
+            );
+        }
+        let handle = {
+            let mut g = self
+                .sync_journal_writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let writer = g.get_or_insert_with(|| {
+                SyncJournalAsyncWriter::new(self.paths.sync_journal_path())
+            });
+            writer.handle()
+        };
+        handle.flush_bytes_sync(encoded)
+    }
+
+    pub fn flush_sync_journal_sync(&self) {
+        let encoded_opt = self
+            .sync_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .serialize_disk_bytes()
+            .ok();
+        let Some(encoded) = encoded_opt else {
+            return;
+        };
+        let existing = self
+            .sync_journal_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(SyncJournalAsyncWriter::handle);
+        if let Some(handle) = existing {
+            let _ = handle.flush_bytes_sync(encoded);
+            return;
+        }
+        let _ = SyncJournalStore::write_serialized_atomic(
+            &self.paths.sync_journal_path(),
+            &encoded,
+            true,
+        );
+    }
+
+    fn schedule_sync_journal_persist(&self) {
+        let Ok(encoded) = self
+            .sync_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .serialize_disk_bytes()
+        else {
+            return;
+        };
+        if gh_win32::virtual_desktop::active().is_some() || cfg!(test) {
+            let _ = SyncJournalStore::write_serialized_atomic(
+                &self.paths.sync_journal_path(),
+                &encoded,
+                true,
+            );
+            return;
+        }
+        let handle = {
+            let mut g = self
+                .sync_journal_writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let writer = g.get_or_insert_with(|| {
+                SyncJournalAsyncWriter::new(self.paths.sync_journal_path())
+            });
+            writer.handle()
+        };
+        handle.schedule(encoded);
+    }
+
+    pub(crate) fn mirror_live_pin_mark(&self, map_id: i32, pin_id: &str, marked: bool) {
+        self.sync_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .apply_live_baseline_override(map_id, pin_id, marked);
+        let active_prov = self.server.active_provider();
+        let cache_cat = self
+            .foreign_pins_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_pin_marked_for_provider(Some(&active_prov), map_id, pin_id, marked);
+        if cache_cat.is_some() {
+            self.foreign_pins_cache_gen.fetch_add(1, Ordering::Release);
+            self.persist_foreign_pins_cache();
+        }
+        self.local_pin_feed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .journal_gen += 1;
+        let radar_cat = self.set_radar_pin_marked(map_id, pin_id, marked);
+        if let Some(cat_name) = cache_cat.or(radar_cat) {
+            self.update_live_foreign_meta_mark(map_id, &cat_name, marked);
+        }
+        self.schedule_sync_journal_persist();
+    }
+
+    pub fn record_local_journal_op(&self, map_id: i32, pin_id: &str, action: PinOpAction) {
+        if map_id <= 0 || validate_pin_id(pin_id).is_err() {
+            return;
+        }
+        let now_ms = Self::current_epoch_ms();
+        let (recorded, prov_hint) = {
+            let mut journal = self
+                .sync_journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let target_acct = journal.account_for_pin_id(pin_id);
+            let hint = (target_acct.provider != SyncProvider::Offline)
+                .then(|| target_acct.provider.as_str().to_owned());
+            let ok = journal
+                .record_local_op_for_account(&target_acct, map_id, pin_id, action, now_ms)
+                .is_ok();
+            (ok, hint)
+        };
+        let marked = action == PinOpAction::Mark;
+        let cache_cat = self
+            .foreign_pins_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_pin_marked_for_provider(prov_hint.as_deref(), map_id, pin_id, marked);
+        if cache_cat.is_some() {
+            self.foreign_pins_cache_gen.fetch_add(1, Ordering::Release);
+            self.persist_foreign_pins_cache();
+        }
+        if recorded {
+            self.schedule_sync_journal_persist();
+            self.local_pin_feed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .journal_gen += 1;
+            let radar_cat = self.set_radar_pin_marked(map_id, pin_id, marked);
+            if let Some(cat_name) = cache_cat.or(radar_cat) {
+                self.update_live_foreign_meta_mark(map_id, &cat_name, marked);
+            }
+            self.refresh_world_map_if_open();
+            let kind = match action {
+                PinOpAction::Mark => "queued_mark",
+                PinOpAction::Unmark => "queued_unmark",
+            };
+            self.record_diag_event("sync_journal", kind);
+        }
+    }
+
+    /// Feeds nearby pins from the pure-Rust `CompactPinIndex` into `NavController` (and Radar/LAN
+    /// when active) strictly when `pin_source_mode() == "no_browser_local"`. Early-exits on
+    /// stationary unchanged frames so idle tracking cost is near zero.
+    pub fn refresh_local_pins_if_needed(self: &Arc<Self>, map_id: i32, lat: f64, lng: f64) {
+        self.ensure_default_catalog_listener();
+        if !self.refresh_local_pins_from_loaded_index(map_id, lat, lng)
+            && lat.is_finite()
+            && lng.is_finite()
+            && LocalCatalogManager::is_allowed_map_id(map_id)
+            && self.pin_source_mode() == "no_browser_local"
+        {
+            self.local_catalog.ensure_map_loading_async(map_id, None);
+        }
+    }
+
+    /// `&self` variant used by `apply_map_m_anchor_at` / `apply_manual_anchor`.
+    /// Returns `false` if the catalog index for `map_id` is not loaded yet.
+    fn refresh_local_pins_from_loaded_index(&self, map_id: i32, lat: f64, lng: f64) -> bool {
+        if !lat.is_finite()
+            || !lng.is_finite()
+            || !LocalCatalogManager::is_allowed_map_id(map_id)
+            || self.pin_source_mode() != "no_browser_local"
+        {
+            return true;
+        }
+        let radar_on = self.radar_active.load(Ordering::Acquire);
+        let lan_connected = self.lan_companion.connected_client_count() > 0;
+        let want_wide = radar_on || lan_connected;
+        let (filter_gen, journal_gen, skip, filter_changed) = {
+            let feed = self
+                .local_pin_feed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let changed_meta = feed.last_map_id != map_id
+                || feed.last_filter_gen != feed.filter_gen
+                || feed.last_journal_gen != feed.journal_gen
+                || feed.last_radar_on != want_wide;
+            let moved = (lat - feed.last_lat).hypot(lng - feed.last_lng) >= 15.0;
+            let filt_changed = feed.last_map_id != map_id || feed.last_filter_gen != feed.filter_gen;
+            (feed.filter_gen, feed.journal_gen, !changed_meta && !moved, filt_changed)
+        };
+        if skip {
+            return true;
+        }
+
+        let (active_labels, show_marked_on_radar, explicitly_cleared) = {
+            let filters = self
+                .local_filters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                filters.effective_active_labels(map_id),
+                filters.show_marked_on_radar,
+                filters.explicitly_cleared_maps.contains(&map_id),
+            )
+        };
+        let offline_edited_map = self
+            .local_filters_edited_offline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&map_id);
+        let search_radius = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .chest_search_radius
+            .max(250.0);
+
+        // Share offline foreign-provider resolution with World Map so Mini-HUD, Radar, and LAN
+        // always guide the exact same AppSample/Kongying pins as World Map in `no_browser_local`.
+        if let Some(fprov) = self.resolve_offline_foreign_provider(map_id)
+            && let Some((cached_pins, _)) =
+                self.cached_web_pins_for_provider_with_marks(&fprov, map_id)
+        {
+            let mut nav_pins: Vec<NavPin> = Vec::new();
+            for p in &cached_pins {
+                if p.marked {
+                    continue;
+                }
+                if (p.lat - lat).hypot(p.lng - lng) <= search_radius {
+                    nav_pins.push(NavPin {
+                        id: p.id.clone(),
+                        map_id,
+                        lat: p.lat,
+                        lng: p.lng,
+                        name: if p.category.is_empty() {
+                            format!("#{}", p.id)
+                        } else {
+                            p.category.clone()
+                        },
+                        category: p.category.clone(),
+                        label_id: Some(i64::from(p.label_id)),
+                        floor_id: p.floor_id.clone(),
+                        is_underground: p.is_underground,
+                        icon_url: p.icon_url.clone(),
+                        ..Default::default()
+                    });
+                    if nav_pins.len() >= 400 {
+                        break;
+                    }
+                }
+            }
+            let had_pins = !nav_pins.is_empty() || !cached_pins.is_empty();
+            {
+                let mut nav = self
+                    .nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                nav.set_pins(nav_pins, filter_changed, None);
+            }
+            if want_wide {
+                let wide: Vec<RadarPin> = cached_pins
+                    .into_iter()
+                    .filter(|p| show_marked_on_radar || !p.marked)
+                    .take(1_500)
+                    .collect();
+                if lan_connected {
+                    self.lan_companion
+                        .update_pins_snapshot(Self::build_lan_pins_snapshot_json(map_id, &wide));
+                }
+                if radar_on {
+                    *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((map_id, Arc::new(wide)));
+                    self.radar_pins_gen.fetch_add(1, Ordering::Release);
+                }
+            }
+            let mut feed = self
+                .local_pin_feed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            feed.last_map_id = map_id;
+            feed.last_lat = lat;
+            feed.last_lng = lng;
+            feed.last_filter_gen = filter_gen;
+            feed.last_journal_gen = journal_gen;
+            feed.last_radar_on = want_wide;
+            feed.last_had_pins = had_pins;
+            return true;
+        }
+
+        if active_labels.is_empty() {
+            if !explicitly_cleared
+                && !offline_edited_map
+                && let Some((_prov, cached_pins)) = self.cached_web_pins_with_marks(map_id, true)
+            {
+                let mut nav_pins: Vec<NavPin> = Vec::new();
+                for p in &cached_pins {
+                    if p.marked {
+                        continue;
+                    }
+                    if (p.lat - lat).hypot(p.lng - lng) <= search_radius {
+                        nav_pins.push(NavPin {
+                            id: p.id.clone(),
+                            map_id,
+                            lat: p.lat,
+                            lng: p.lng,
+                            name: if p.category.is_empty() {
+                                format!("#{}", p.id)
+                            } else {
+                                p.category.clone()
+                            },
+                            category: p.category.clone(),
+                            label_id: Some(i64::from(p.label_id)),
+                            floor_id: p.floor_id.clone(),
+                            is_underground: p.is_underground,
+                            icon_url: p.icon_url.clone(),
+                            ..Default::default()
+                        });
+                        if nav_pins.len() >= 400 {
+                            break;
+                        }
+                    }
+                }
+                let had_pins = !nav_pins.is_empty() || !cached_pins.is_empty();
+                {
+                    let mut nav = self
+                        .nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    nav.set_pins(nav_pins, filter_changed, None);
+                }
+                if want_wide {
+                    let wide: Vec<RadarPin> = cached_pins
+                        .into_iter()
+                        .filter(|p| show_marked_on_radar || !p.marked)
+                        .take(1_500)
+                        .collect();
+                    if lan_connected {
+                        self.lan_companion
+                            .update_pins_snapshot(Self::build_lan_pins_snapshot_json(map_id, &wide));
+                    }
+                    if radar_on {
+                        *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((map_id, Arc::new(wide)));
+                        self.radar_pins_gen.fetch_add(1, Ordering::Release);
+                    }
+                }
+                let mut feed = self
+                    .local_pin_feed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                feed.last_map_id = map_id;
+                feed.last_lat = lat;
+                feed.last_lng = lng;
+                feed.last_filter_gen = filter_gen;
+                feed.last_journal_gen = journal_gen;
+                feed.last_radar_on = want_wide;
+                feed.last_had_pins = had_pins;
+                return true;
+            }
+            let mut feed = self
+                .local_pin_feed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let had = feed.last_had_pins;
+            feed.last_map_id = map_id;
+            feed.last_lat = lat;
+            feed.last_lng = lng;
+            feed.last_filter_gen = filter_gen;
+            feed.last_journal_gen = journal_gen;
+            feed.last_radar_on = want_wide;
+            feed.last_had_pins = false;
+            drop(feed);
+            if had {
+                self.nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_pins(Vec::new(), true, None);
+                if radar_on {
+                    *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((map_id, Arc::new(Vec::new())));
+                    self.radar_pins_gen.fetch_add(1, Ordering::Release);
+                }
+                if lan_connected {
+                    self.lan_companion.update_pins_snapshot(json!({
+                        "map_id": map_id,
+                        "names": [],
+                        "icon_urls": [],
+                        "categories": [],
+                        "pins": [],
+                    }));
+                }
+            }
+            return true;
+        }
+
+        let Some(index) = self.local_catalog.get_loaded_index(map_id) else {
+            // While `LocalCatalog` is still downloading on a cold offline launch, immediately serve
+            // any cached official/foreign web snapshot unless the user explicitly cleared/edited.
+            if !explicitly_cleared
+                && !offline_edited_map
+                && let Some((_prov, cached_pins)) = self.cached_web_pins_with_marks(map_id, true)
+            {
+                let nav_pins: Vec<NavPin> = cached_pins
+                    .iter()
+                    .filter(|p| !p.marked && (p.lat - lat).hypot(p.lng - lng) <= search_radius)
+                    .take(400)
+                    .map(|p| NavPin {
+                        id: p.id.clone(),
+                        map_id,
+                        lat: p.lat,
+                        lng: p.lng,
+                        name: if p.category.is_empty() {
+                            format!("#{}", p.id)
+                        } else {
+                            p.category.clone()
+                        },
+                        category: p.category.clone(),
+                        label_id: Some(i64::from(p.label_id)),
+                        floor_id: p.floor_id.clone(),
+                        is_underground: p.is_underground,
+                        icon_url: p.icon_url.clone(),
+                        ..Default::default()
+                    })
+                    .collect();
+                self.nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_pins(nav_pins, filter_changed, None);
+            }
+            return false;
+        };
+
+        let lang = get_language();
+        let tree = self.local_catalog.get_loaded_tree(map_id);
+
+        let marked_u64 = {
+            let mut journal = self
+                .sync_journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let acct = journal.official_account();
+            let (_, marked_u64) = journal.effective_marked_arcs(&acct, map_id);
+            drop(journal);
+            marked_u64
+        };
+        let nav_hits = index.query_radius(
+            lat,
+            lng,
+            search_radius,
+            &active_labels,
+            false,
+            |id| marked_u64.contains(&id),
+            400,
+        );
+        let radar_hits_with_mark = if want_wide {
+            let raw = index.query_radius(
+                lat,
+                lng,
+                900.0,
+                &active_labels,
+                true,
+                |_| false,
+                1_500,
+            );
+            let mut out = Vec::with_capacity(raw.len());
+            for p in raw {
+                let marked = marked_u64.contains(&p.id);
+                if marked && !show_marked_on_radar {
+                    continue;
+                }
+                out.push((p, marked));
+            }
+            Some(out)
+        } else {
+            None
+        };
+
+        let mut nav_pins = Vec::with_capacity(nav_hits.len());
+        for p in &nav_hits {
+            let pid_str = p.id.to_string();
+            let lid_i32 = p.label_id as i32;
+            let cat_name = self
+                .label_catalog
+                .get_label(map_id, Some(lid_i32), Some(&lang))
+                .or_else(|| tree.as_ref().and_then(|t| t.lookup_name(p.label_id).map(str::to_owned)))
+                .unwrap_or_else(|| format!("Pin {pid_str}"));
+            let icon_url = self
+                .label_catalog
+                .get_icon_url(map_id, lid_i32)
+                .or_else(|| {
+                    tree.as_ref()
+                        .and_then(|t| t.lookup_icon_url(p.label_id).map(str::to_owned))
+                });
+            let floor_id_opt = (p.floor_id > 0).then_some(p.floor_id as i32);
+            let floor_id_str = floor_id_opt.map(|f| f.to_string());
+            let floor_name_short = floor_id_opt
+                .map(|_| {
+                    self.localize_floor(
+                        map_id,
+                        floor_id_opt,
+                        "",
+                        None,
+                        p.is_underground(),
+                        &lang,
+                    )
+                    .short
+                })
+                .unwrap_or_default();
+            let mut pin = NavPin {
+                id: pid_str.clone(),
+                map_id,
+                lat: f64::from(p.lat),
+                lng: f64::from(p.lng),
+                name: cat_name.clone(),
+                category: cat_name,
+                label_id: Some(i64::from(p.label_id)),
+                floor_id: floor_id_str,
+                floor_name: (!floor_name_short.is_empty()).then_some(floor_name_short),
+                is_underground: p.is_underground(),
+                icon_url,
+                ..Default::default()
+            };
+            if let Some(cached) = self.guide_fetcher.get_cached(&pid_str, None) {
+                merge_guide_into_pin(&mut pin, &cached);
+            }
+            nav_pins.push(pin);
+        }
+
+        let had_pins = !nav_pins.is_empty();
+        {
+            let mut nav = self
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            nav.set_pins(nav_pins, filter_changed, Some((lat, lng, search_radius)));
+        }
+
+        if let Some(wide_pins) = radar_hits_with_mark {
+            let mut radar_vec = Vec::with_capacity(wide_pins.len());
+            for (p, marked) in wide_pins {
+                let lid_i32 = p.label_id as i32;
+                let cat_name = self
+                    .label_catalog
+                    .get_label(map_id, Some(lid_i32), Some(&lang))
+                    .or_else(|| tree.as_ref().and_then(|t| t.lookup_name(p.label_id).map(str::to_owned)))
+                    .unwrap_or_default();
+                let icon_url = self
+                    .label_catalog
+                    .get_icon_url(map_id, lid_i32)
+                    .or_else(|| {
+                        tree.as_ref()
+                            .and_then(|t| t.lookup_icon_url(p.label_id).map(str::to_owned))
+                    });
+                radar_vec.push(RadarPin {
+                    id: p.id.to_string(),
+                    lat: f64::from(p.lat),
+                    lng: f64::from(p.lng),
+                    label_id: lid_i32,
+                    icon_url,
+                    floor_id: (p.floor_id > 0).then(|| p.floor_id.to_string()),
+                    marked,
+                    is_underground: p.is_underground(),
+                    icon_sign: i32::from(p.icon_sign()),
+                    z_level: i32::from(p.z_level()),
+                    category: cat_name,
+                });
+            }
+            if lan_connected {
+                self.lan_companion
+                    .update_pins_snapshot(Self::build_lan_pins_snapshot_json(map_id, &radar_vec));
+            }
+            if radar_on {
+                *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((map_id, Arc::new(radar_vec)));
+                self.radar_pins_gen.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        let mut feed = self
+            .local_pin_feed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        feed.last_map_id = map_id;
+        feed.last_lat = lat;
+        feed.last_lng = lng;
+        feed.last_filter_gen = filter_gen;
+        feed.last_journal_gen = journal_gen;
+        feed.last_radar_on = want_wide;
+        feed.last_had_pins = had_pins;
+        true
+    }
+
+    pub fn handle_local_sync_command(&self, method: &str, payload: &Value) -> CoreResult<Value> {
+        if method.eq_ignore_ascii_case("GET") {
+            return Ok(self.local_sync_status_json());
+        }
+        let req = payload
+            .as_object()
+            .ok_or_else(|| CoreError::InvalidArgument("local_sync payload must be an object".into()))?;
+        let action = json_str_trimmed(req.get("action")).to_ascii_lowercase();
+        let now_ms = Self::current_epoch_ms();
+        match action.as_str() {
+            "catalog_status" => Ok(self.local_pin_store_diag_json()),
+            "set_filters" => {
+                let map_id = json_i64(req.get("map_id")).unwrap_or(0) as i32;
+                if !LocalCatalogManager::is_allowed_map_id(map_id) {
+                    return Err(CoreError::InvalidArgument(format!("unsupported map_id: {map_id}")));
+                }
+                let raw_labels = req
+                    .get("label_ids")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| CoreError::InvalidArgument("label_ids array required".into()))?;
+                let mut labels = std::collections::BTreeSet::new();
+                for v in raw_labels.iter().take(512) {
+                    if let Some(n) = json_i64(Some(v)).filter(|&x| x > 0)
+                        && let Ok(u) = u32::try_from(n)
+                    {
+                        labels.insert(u);
+                    }
+                }
+                let (count, show_marked) = {
+                    let mut filters = self
+                        .local_filters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(sm) = req.get("show_marked_on_radar").and_then(Value::as_bool) {
+                        filters.show_marked_on_radar = sm;
+                    }
+                    let count = filters.set_active_labels(map_id, labels)?;
+                    filters.save_atomic(&self.paths.local_filters_path())?;
+                    (count, filters.show_marked_on_radar)
+                };
+                self.local_pin_feed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .filter_gen += 1;
+                self.record_diag_event("local_filters", "updated");
+                Ok(json!({
+                    "ok": true,
+                    "map_id": map_id,
+                    "active_label_count": count,
+                    "show_marked_on_radar": show_marked,
+                }))
+            }
+            "ingest_snapshot" => {
+                let provider = SyncProvider::parse(&json_str_trimmed(req.get("provider")))?;
+                let account = AccountKey::new(provider, &json_str_trimmed(req.get("account_hash")))?;
+                let map_id = json_i64(req.get("map_id")).unwrap_or(0) as i32;
+                if !LocalCatalogManager::is_allowed_map_id(map_id) {
+                    return Err(CoreError::InvalidArgument(format!("unsupported map_id: {map_id}")));
+                }
+                let logged_in = req.get("logged_in").and_then(Value::as_bool).unwrap_or(false);
+                let raw_ids = req
+                    .get("marked_ids")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| CoreError::InvalidArgument("marked_ids array required".into()))?;
+                if raw_ids.len() > gh_core::sync_journal::MAX_SNAPSHOT_IDS_PER_MAP {
+                    return Err(CoreError::InvalidData("marked_ids exceeds cap".into()));
+                }
+                let mut marked_ids = std::collections::BTreeSet::new();
+                for item in raw_ids {
+                    if let Some(s) = item.as_str() {
+                        marked_ids.insert(validate_pin_id(s)?);
+                    } else if let Some(n) = item.as_u64().filter(|&v| v > 0) {
+                        marked_ids.insert(n.to_string());
+                    }
+                }
+                let active_labels: std::collections::BTreeSet<u32> = req
+                    .get("active_label_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .take(512)
+                            .filter_map(|v| {
+                                let n = json_i64(Some(v)).filter(|&x| x > 0)?;
+                                u32::try_from(n).ok()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (outcome, encoded) = {
+                    let mut journal = self
+                        .sync_journal
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let out = journal.ingest_web_snapshot(
+                        account,
+                        map_id,
+                        marked_ids,
+                        logged_in,
+                        now_ms,
+                    )?;
+                    let bytes = journal.serialize_disk_bytes()?;
+                    (out, bytes)
+                };
+                self.persist_sync_journal_bytes_sync(encoded)?;
+                if is_official_sync_provider(provider)
+                    && !outcome.account_mismatch
+                    && !active_labels.is_empty()
+                {
+                    let owner_opt = {
+                        let o = json_str_trimmed(req.get("_active_owner_tab_id"));
+                        if !o.is_empty() {
+                            Some(o)
+                        } else {
+                            self.server.active_owner_tab_id()
+                        }
+                    };
+                    let cur_prov = self.server.active_provider();
+                    if cur_prov == provider.as_str() {
+                        let _ = self.apply_live_web_filters(
+                            owner_opt,
+                            &cur_prov,
+                            map_id,
+                            active_labels.clone(),
+                            None,
+                        );
+                    }
+                    let seeded = {
+                        let mut filters = self
+                            .local_filters
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if filters.active_labels(map_id).is_empty()
+                            && !filters.explicitly_cleared_maps.contains(&map_id)
+                        {
+                            let _ = filters.set_web_synced_labels(map_id, active_labels)?;
+                            filters.save_atomic(&self.paths.local_filters_path())?;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if seeded {
+                        self.local_pin_feed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .filter_gen += 1;
+                    }
+                }
+                self.local_pin_feed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .journal_gen += 1;
+                self.record_diag_event(
+                    "sync_journal",
+                    if outcome.account_mismatch {
+                        "snapshot_account_mismatch"
+                    } else {
+                        "snapshot_ingested"
+                    },
+                );
+                self.refresh_world_map_if_open();
+                serde_json::to_value(outcome).map_err(CoreError::Json)
+            }
+            "claim_flush_batch" => {
+                let provider = SyncProvider::parse(&json_str_trimmed(req.get("provider")))?;
+                let account = AccountKey::new(provider, &json_str_trimmed(req.get("account_hash")))?;
+                let owner_tab_id = {
+                    let active = json_str_trimmed(req.get("_active_owner_tab_id"));
+                    if req.get("_caller_is_map_tab").and_then(Value::as_bool) == Some(true)
+                        && !active.is_empty()
+                    {
+                        active
+                    } else {
+                        json_str_trimmed(req.get("owner_tab_id").or_else(|| req.get("tab_id")))
+                    }
+                };
+                let map_id_filter = json_i64(req.get("map_id")).map(|m| m as i32);
+                let max_batch = json_i64(req.get("max_batch")).unwrap_or(50).clamp(1, 50) as usize;
+                let allow_confirmed_large = req
+                    .get("allow_confirmed_large")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let batch = self
+                    .sync_journal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .acquire_flush_batch(
+                        &owner_tab_id,
+                        &account,
+                        map_id_filter,
+                        max_batch,
+                        allow_confirmed_large,
+                        now_ms,
+                    )?;
+                if batch.is_some() {
+                    self.record_diag_event("sync_journal", "flush_batch_claimed");
+                }
+                Ok(json!({ "ok": true, "batch": batch }))
+            }
+            "ack_flush_batch" => {
+                let lease_id = json_str_trimmed(req.get("lease_id"));
+                let owner_tab_id = {
+                    let active = json_str_trimmed(req.get("_active_owner_tab_id"));
+                    if req.get("_caller_is_map_tab").and_then(Value::as_bool) == Some(true)
+                        && !active.is_empty()
+                    {
+                        active
+                    } else {
+                        json_str_trimmed(req.get("owner_tab_id").or_else(|| req.get("tab_id")))
+                    }
+                };
+                let acked_op_ids: Vec<u64> = req
+                    .get("acked_op_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                let failed_op_ids: Vec<(u64, String)> = req
+                    .get("failed_op_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let obj = item.as_object()?;
+                                let id = obj.get("op_id")?.as_u64()?;
+                                let code = json_str_trimmed(obj.get("error_code"));
+                                Some((id, code))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (outcome, encoded) = {
+                    let mut journal = self
+                        .sync_journal
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let out = journal.ack_flush_batch(
+                        &lease_id,
+                        &owner_tab_id,
+                        &acked_op_ids,
+                        &failed_op_ids,
+                        now_ms,
+                    )?;
+                    let bytes = journal.serialize_disk_bytes()?;
+                    (out, bytes)
+                };
+                self.persist_sync_journal_bytes_sync(encoded)?;
+                self.local_pin_feed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .journal_gen += 1;
+                self.record_diag_event("sync_journal", "flush_batch_acked");
+                self.refresh_world_map_if_open();
+                serde_json::to_value(outcome).map_err(CoreError::Json)
+            }
+            "adopt_offline_ops" => {
+                let provider = SyncProvider::parse(&json_str_trimmed(req.get("provider")))?;
+                let account = AccountKey::new(provider, &json_str_trimmed(req.get("account_hash")))?;
+                let (adopted, flush_decision, encoded) = {
+                    let mut journal = self
+                        .sync_journal
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let count = journal.adopt_offline_ops_into(&account, now_ms)?;
+                    let bytes = journal.serialize_disk_bytes()?;
+                    let dec = journal.evaluate_flush_policy(&account);
+                    (count, dec, bytes)
+                };
+                self.persist_sync_journal_bytes_sync(encoded)?;
+                self.local_pin_feed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .journal_gen += 1;
+                self.record_diag_event("sync_journal", "offline_ops_adopted");
+                self.refresh_world_map_if_open();
+                Ok(json!({
+                    "ok": true,
+                    "adopted": adopted,
+                    "flush_decision": flush_decision,
+                }))
+            }
+            "discard_offline_ops" => {
+                let req_provider = {
+                    let p = json_str_trimmed(req.get("provider"));
+                    if p.is_empty() {
+                        None
+                    } else {
+                        SyncProvider::parse(&p).ok()
+                    }
+                };
+                let (discarded, encoded) = {
+                    let mut journal = self
+                        .sync_journal
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let eff_provider = req_provider.or_else(|| {
+                        let ap = journal.active_account().provider;
+                        (ap != SyncProvider::Offline).then_some(ap)
+                    });
+                    let count = journal.discard_offline_ops_for_provider(eff_provider);
+                    let bytes = journal.serialize_disk_bytes()?;
+                    (count, bytes)
+                };
+                self.persist_sync_journal_bytes_sync(encoded)?;
+                self.local_pin_feed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .journal_gen += 1;
+                self.record_diag_event("sync_journal", "offline_ops_discarded");
+                self.refresh_world_map_if_open();
+                Ok(json!({
+                    "ok": true,
+                    "discarded": discarded,
+                }))
+            }
+            _ => Err(CoreError::InvalidArgument("unsupported local_sync action".into())),
+        }
+    }
+
+    pub fn last_diag_bundle_name(&self) -> Option<String> {
+        let entries = std::fs::read_dir(&self.paths.diagnostics_dir).ok()?;
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                (n.starts_with("diag_") && !n.ends_with(".zip") && e.path().is_dir()).then_some(n)
+            })
+            .collect();
+        names.sort();
+        names.pop()
+    }
+
+    pub fn invalidate_wm_disk_meta_cache(&self) {
+        *self
+            .wm_disk_meta_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn probe_map_catalog_files(&self) -> [bool; 7] {
+        let mut flags = [false; 7];
+        for (slot, &id) in flags.iter_mut().zip(WORLD_MAP_IDS.iter()) {
+            *slot = self
+                .paths
+                .cache_dir
+                .join(format!("crossmap_hoyo_pts_map{id}_v1.json"))
+                .is_file();
+        }
+        flags
+    }
+
+    fn cached_wm_disk_meta(&self) -> (Vec<SavedRouteMeta>, Option<String>, [bool; 7]) {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        let cached_opt = {
+            let g = self
+                .wm_disk_meta_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.as_ref()
+                .map(|(at, r, d, mf)| (at.elapsed() < TTL, r.clone(), d.clone(), *mf))
+        };
+        if let Some((fresh, routes, diag, map_files)) = cached_opt
+            && (fresh || (!cfg!(test) && gh_win32::virtual_desktop::active().is_none()))
+        {
+            return (routes, diag, map_files);
+        }
+        let saved_routes = list_saved_routes(&self.paths.routes_dir()).unwrap_or_default();
+        let last_diag_folder = self.last_diag_bundle_name().filter(|s| !s.is_empty());
+        let map_files = self.probe_map_catalog_files();
+        *self
+            .wm_disk_meta_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((
+            Instant::now(),
+            saved_routes.clone(),
+            last_diag_folder.clone(),
+            map_files,
+        ));
+        (saved_routes, last_diag_folder, map_files)
+    }
+
+    fn refresh_wm_disk_meta_async(self: &Arc<Self>) {
+        if cfg!(test) || gh_win32::virtual_desktop::active().is_some() {
+            self.invalidate_wm_disk_meta_cache();
+            let _ = self.cached_wm_disk_meta();
+            return;
+        }
+        if self.wm_disk_meta_refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let st = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("gh-wm-disk-meta".to_owned())
+            .spawn(move || {
+                gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
+                let saved_routes = list_saved_routes(&st.paths.routes_dir()).unwrap_or_default();
+                let last_diag_folder = st.last_diag_bundle_name().filter(|s| !s.is_empty());
+                let map_files = st.probe_map_catalog_files();
+                let _ = st.autostart_status();
+                *st.wm_disk_meta_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some((Instant::now(), saved_routes, last_diag_folder, map_files));
+                st.wm_disk_meta_refreshing.store(false, Ordering::Release);
+                st.refresh_world_map_if_open();
+            });
+    }
+
+    fn default_map_center(&self, map_id: i32) -> (f64, f64) {
+        let db = self.maps_db();
+        if let Some(mdata) = db.map(map_id) {
+            let mut sx = 0.0f64;
+            let mut sy = 0.0f64;
+            let mut n = 0usize;
+            for wp in mdata.waypoints.iter().filter(|w| w.is_primary) {
+                if wp.x_pos.is_finite() && wp.y_pos.is_finite() {
+                    sx += wp.x_pos;
+                    sy += wp.y_pos;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                for wp in &mdata.waypoints {
+                    if wp.x_pos.is_finite() && wp.y_pos.is_finite() {
+                        sx += wp.x_pos;
+                        sy += wp.y_pos;
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                return (sx / n as f64, sy / n as f64);
+            }
+            if let Some(ref d2) = mdata.detail_v2
+                && let Some([mw, mh]) = d2.original_map_size
+            {
+                return (mw * 0.5 - d2.origin[0], mh * 0.5 - d2.origin[1]);
+            }
+        }
+        (0.0, 0.0)
+    }
+
+    fn localized_short_map_name(map_id: i32, lang: &str) -> &'static str {
+        match (lang, map_id) {
+            ("vi", 2) => "Teyvat",
+            ("vi", 7) => "Enkanomiya",
+            ("vi", 9) => "Vực Đá Sâu",
+            ("vi", 34) => "Biển Kỷ Nguyên Cũ",
+            ("vi", 36) => "Núi Thánh Viễn Cổ",
+            ("vi", 37) => "Thần Điện Không Gian",
+            ("vi", 40) => "Sương Nguyệt",
+            ("ja", 2) => "テイワット",
+            ("ja", 7) => "淵下宮",
+            ("ja", 9) => "層岩巨淵",
+            ("ja", 34) => "往日の海",
+            ("ja", 36) => "古の聖山",
+            ("ja", 37) => "空間の神殿",
+            ("ja", 40) => "霜月",
+            ("ru", 2) => "Тейват",
+            ("ru", 7) => "Энканомия",
+            ("ru", 9) => "Разлом",
+            ("ru", 34) => "Море древн.",
+            ("ru", 36) => "Священная гора",
+            ("ru", 37) => "Храм пространства",
+            ("ru", 40) => "Морозная Луна",
+            ("zh-hans", 2) => "提瓦特",
+            ("zh-hans", 7) => "渊下宫",
+            ("zh-hans", 9) => "层岩巨渊",
+            ("zh-hans", 34) => "旧日之海",
+            ("zh-hans", 36) => "远古圣山",
+            ("zh-hans", 37) => "空间神殿",
+            ("zh-hans", 40) => "霜月",
+            (_, 2) => "Teyvat",
+            (_, 7) => "Enkanomiya",
+            (_, 9) => "The Chasm",
+            (_, 34) => "Bygone Sea",
+            (_, 36) => "Sacred Mountain",
+            (_, 37) => "Temple of Space",
+            (_, 40) => "Frostmoon",
+            _ => "Map",
+        }
+    }
+
+    fn prefetch_viewport_tiles_async(
+        &self,
+        map_id: i32,
+        center_wx: Option<f64>,
+        center_wy: Option<f64>,
+    ) {
+        const MAX_PREFETCH: usize = 24;
+        let assets = self.live_assets();
+        if let Some(mdata) = assets.maps_db.map(map_id)
+            && let Some(ref d2) = mdata.detail_v2
+            && !d2.map_version.trim().is_empty()
+        {
+            let (fb_x, fb_y) = self.default_map_center(map_id);
+            let cx_w = center_wx.filter(|v| v.is_finite()).unwrap_or(fb_x);
+            let cy_w = center_wy.filter(|v| v.is_finite()).unwrap_or(fb_y);
+            let mut tiles: Vec<(i32, i32, i32)> = Vec::with_capacity(MAX_PREFETCH);
+
+            let push_window = |tiles: &mut Vec<(i32, i32, i32)>, z: i32, half: i32| {
+                let (max_tx, max_ty) = d2.max_tile_xy(z);
+                let s = 2f64.powi(z);
+                let ctx = (((cx_w + d2.origin[0]) * s / 256.0).floor() as i32).clamp(0, max_tx);
+                let cty = (((cy_w + d2.origin[1]) * s / 256.0).floor() as i32).clamp(0, max_ty);
+                let mut ring = Vec::new();
+                for ty in (cty - half).max(0)..=(cty + half).min(max_ty) {
+                    for tx in (ctx - half).max(0)..=(ctx + half).min(max_tx) {
+                        ring.push((tx, ty));
+                    }
+                }
+                ring.sort_by_key(|&(tx, ty)| {
+                    (tx - ctx).abs() + (ty - cty).abs()
+                });
+                for (tx, ty) in ring {
+                    if tiles.len() >= MAX_PREFETCH {
+                        break;
+                    }
+                    let key = (z, tx, ty);
+                    if !tiles.contains(&key) {
+                        tiles.push(key);
+                    }
+                }
+            };
+
+            let z_min = d2.min_zoom;
+            push_window(&mut tiles, z_min, 1);
+            let (cam_zoom, cam_dpi) = self.world_map.current_camera_zoom_and_dpi();
+            let target_z = ((cam_zoom + f64::from(cam_dpi.max(0.75)).log2()).ceil() as i32)
+                .clamp(d2.min_zoom, d2.max_zoom);
+            if target_z != z_min {
+                push_window(&mut tiles, target_z, 2);
+            }
+            if !tiles.is_empty() {
+                assets
+                    .hd_provider
+                    .prefetch_priority_color_tiles_async(map_id, &tiles);
+            }
+        }
+    }
+
+    fn player_world_xy_for_map(&self, map_id: i32) -> (Option<f64>, Option<f64>) {
+        let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref lp) = gs.last_pos
+            && lp.get("map_id").and_then(Value::as_i64).unwrap_or(2) as i32 == map_id
+        {
+            (
+                lp.get("world_x").and_then(Value::as_f64),
+                lp.get("world_y").and_then(Value::as_f64),
+            )
+        } else {
+            (None, None)
+        }
+    }
+
+    fn ensure_default_catalog_listener(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.local_catalog
+            .set_default_on_ready(Arc::new(move |ready_map_id| {
+                if let Some(st) = weak.upgrade() {
+                    st.local_pin_feed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .filter_gen += 1;
+                    let pos_opt = {
+                        let gs = st.game_state.lock().unwrap_or_else(|e| e.into_inner());
+                        gs.last_pos.as_ref().and_then(|lp| {
+                            let mid = lp.get("map_id").and_then(Value::as_i64).unwrap_or(2) as i32;
+                            let lat = lp.get("world_y").and_then(Value::as_f64)?;
+                            let lng = lp.get("world_x").and_then(Value::as_f64)?;
+                            (mid == ready_map_id).then_some((lat, lng))
+                        })
+                    };
+                    if let Some((lat, lng)) = pos_opt {
+                        let _ = st.refresh_local_pins_from_loaded_index(ready_map_id, lat, lng);
+                    }
+                    st.invalidate_wm_disk_meta_cache();
+                    st.refresh_world_map_if_open();
+                }
+            }));
+    }
+
+    fn ensure_world_map_catalog_async(self: &Arc<Self>, map_id: i32) {
+        self.ensure_default_catalog_listener();
+        if !LocalCatalogManager::is_allowed_map_id(map_id)
+            || self.local_catalog.get_loaded_index(map_id).is_some()
+        {
+            return;
+        }
+        self.local_catalog.ensure_map_loading_async(map_id, None);
+    }
+
+    pub fn open_world_map(self: &Arc<Self>) {
+        #[cfg(not(windows))]
+        {
+            tracing::info!(
+                "[WorldMap] Native World Map window is not supported on this platform yet; skipping open."
+            );
+        }
+        #[cfg(windows)]
+        {
+            self.wm_open_epoch.fetch_add(1, Ordering::AcqRel);
+            // Hydrate live filters & radar pins from the latest authoritative `/lan_pins` snapshot if
+            // a Web Map tab was already open before the user opened the App Map.
+            let mut hydrated_web_map_id: Option<i32> = None;
+            if self.pin_source_mode() == "browser_live" {
+                let active_owner = self.server.active_owner_tab_id();
+                let active_provider = self.server.active_provider();
+                if let Some(raw_json) = self.lan_companion.latest_pins_snapshot_json()
+                    && let Ok(val) = serde_json::from_str::<Value>(&raw_json)
+                {
+                    let snap_owner = val
+                        .get("tab_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let snap_prov = val
+                        .get("provider_id")
+                        .or_else(|| val.get("provider"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "hoyolab".to_owned());
+                    let owner_ok = match (active_owner.as_deref(), snap_owner) {
+                        (Some(cur), Some(so)) => cur == so,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    };
+                    if owner_ok && snap_prov == active_provider {
+                        let smid = json_i64(val.get("map_id")).unwrap_or(0) as i32;
+                        if LocalCatalogManager::is_allowed_map_id(smid) {
+                            hydrated_web_map_id = Some(smid);
+                            let need_meta = if is_official_web_provider(&active_provider) {
+                                self.active_hoyolab_live_filters(smid).is_none()
+                            } else {
+                                self.active_foreign_web_meta(smid).is_none()
+                            };
+                            if need_meta {
+                                self.sync_live_web_filters_from_payload(&val, true);
+                            }
+                        }
+                        let need_pins = self
+                            .radar_pins
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_none();
+                        if need_pins {
+                            let (rmid, mut pins) = parse_radar_pins_payload(&val);
+                            if rmid > 0 {
+                                pins.truncate(MAX_CACHED_WEB_PINS_PER_MAP);
+                                self.reconcile_hydrated_radar_pins(
+                                    &active_provider,
+                                    rmid,
+                                    &mut pins,
+                                );
+                                *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some((rmid, Arc::new(pins)));
+                                self.radar_pins_gen.fetch_add(1, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+                if hydrated_web_map_id.is_none() {
+                    let guard = self
+                        .live_web_filters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref st) = *guard
+                        && st.provider == active_provider
+                        && (active_owner.is_none()
+                            || st.owner_tab_id.as_deref() == active_owner.as_deref())
+                    {
+                        hydrated_web_map_id = st.last_active_map_id;
+                    }
+                }
+            }
+
+            let cur_mid = {
+                let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+                gs.last_pos
+                    .as_ref()
+                    .and_then(|p| p.get("map_id").and_then(Value::as_i64))
+                    .map(|v| v as i32)
+                    .filter(|&m| LocalCatalogManager::is_allowed_map_id(m))
+                    .or_else(|| {
+                        hydrated_web_map_id.filter(|&m| LocalCatalogManager::is_allowed_map_id(m))
+                    })
+                    .unwrap_or_else(|| self.wm_selected_map_id.load(Ordering::Acquire).max(2))
+            };
+            let lang = get_language();
+            self.wm_selected_map_id.store(cur_mid, Ordering::Release);
+            {
+                let saved_focus = self
+                    .local_filters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .focus_keys(cur_mid);
+                if !saved_focus.is_empty() {
+                    let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+                    if nav.focus_keys_arc().is_empty() {
+                        let _ = nav.set_focus_keys(saved_focus);
+                    }
+                }
+            }
+            self.pin_icon_cache.reopen();
+            self.ensure_world_map_catalog_async(cur_mid);
+            self.label_catalog.prefetch_map_locale(cur_mid, Some(&lang));
+            let (pwx, pwy) = self.player_world_xy_for_map(cur_mid);
+            self.prefetch_viewport_tiles_async(cur_mid, pwx, pwy);
+            let sel_pin = self
+                .wm_selected_pin_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let snap = self.build_world_map_snapshot(cur_mid, sel_pin.as_deref());
+            self.wm_routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_snapshot = Some(snap.clone());
+            let assets: Arc<dyn gh_hud::RadarAssetSource> = Arc::new(AppRadarAssetSource {
+                live_assets: Arc::clone(&self.live_assets),
+                icon_cache: self.pin_icon_cache.clone(),
+            });
+            let st = Arc::clone(self);
+            self.world_map.open(
+                snap,
+                assets,
+                Some(Arc::new(move |action| {
+                    st.handle_world_map_action(action);
+                })),
+            );
+            let rect_now = self
+                .game_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rect;
+            self.maybe_show_restored_route_notice(rect_now);
+            self.suppress_ctx
+                .set_world_map_hwnd(self.world_map.hwnd_raw());
+            let needs_meta = self
+                .wm_disk_meta_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_none_or(|(at, _, _, _)| at.elapsed() >= std::time::Duration::from_secs(5));
+            if needs_meta && !cfg!(test) && gh_win32::virtual_desktop::active().is_none() {
+                self.refresh_wm_disk_meta_async();
+            }
+        }
+    }
+
+    /// Smart 3-state toggle (`Alt+M`): closed -> open, background -> bring to front,
+    /// foreground -> close to 0 MB and return focus to Genshin Impact.
+    pub fn handle_world_map_toggle_hotkey(self: &Arc<Self>) {
+        if !self.world_map.is_open() {
+            self.open_world_map();
+        } else if self.world_map.is_foreground() {
+            self.close_world_map_and_return_to_game();
+        } else {
+            self.world_map.bring_to_front();
+        }
+    }
+
+    pub fn close_world_map(&self) {
+        self.wm_open_epoch.fetch_add(1, Ordering::AcqRel);
+        self.hotkey_mgr.set_recording_bypass(false);
+        self.world_map.close();
+        self.suppress_ctx.set_world_map_hwnd(None);
+        *self
+            .wm_selected_pin_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .wm_pins_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let radar_on = self.radar_active.load(Ordering::Acquire);
+        if !radar_on {
+            if self
+                .radar_pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .is_some()
+            {
+                self.radar_pins_gen.fetch_add(1, Ordering::Release);
+            }
+            if !self.lan_companion.is_running() {
+                self.pin_icon_cache.stop();
+            }
+        }
+        let mut wr = self.wm_routes.lock().unwrap_or_else(|e| e.into_inner());
+        wr.last_snapshot = None;
+        wr.catalog_seq = wr.catalog_seq.wrapping_add(1);
+        wr.preview_seq = wr.preview_seq.wrapping_add(1);
+        wr.comm_loading = false;
+        wr.comm_preview_loading = false;
+        wr.comm_packs.clear();
+        wr.comm_packs.shrink_to_fit();
+        wr.comm_total_count = 0;
+        wr.comm_has_more = false;
+        wr.comm_error = None;
+        wr.comm_search_hint = None;
+        wr.comm_preview = None;
+        wr.cached_hotkeys = None;
+        wr.comm_preview_error = None;
+        if wr.comm_download_title.is_none() {
+            wr.comm_download_error = None;
+        }
+    }
+
+    pub fn close_world_map_and_return_to_game(&self) {
+        self.close_world_map();
+        if !gh_win32::runtime::is_desktop_sandbox_env()
+            && gh_win32::virtual_desktop::active().is_none()
+            && let Some(game_hwnd) = WindowFinder::find_game_window_any_state(&WINDOW_TITLES)
+        {
+            let _ = WindowFinder::focus_window(game_hwnd);
+        }
+    }
+
+    pub fn refresh_world_map_if_open(&self) {
+        if !self.world_map.is_open() {
+            return;
+        }
+        let map_id = self.wm_selected_map_id.load(Ordering::Acquire).max(2);
+        let sel_pin = self
+            .wm_selected_pin_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let snap = self.build_world_map_snapshot(map_id, sel_pin.as_deref());
+        self.wm_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_snapshot = Some(snap.clone());
+        self.world_map.update_snapshot(snap);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_map_player(
+        &self,
+        map_id: i32,
+        wx: f64,
+        wy: f64,
+        body_deg: Option<f64>,
+        cam_deg: Option<f64>,
+        is_ug: bool,
+        floor_id: Option<i32>,
+        floor_short: String,
+    ) {
+        self.push_world_map_player_ex(
+            map_id,
+            wx,
+            wy,
+            body_deg,
+            cam_deg,
+            is_ug,
+            floor_id,
+            floor_short,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_map_player_ex(
+        &self,
+        map_id: i32,
+        wx: f64,
+        wy: f64,
+        body_deg: Option<f64>,
+        cam_deg: Option<f64>,
+        is_ug: bool,
+        floor_id: Option<i32>,
+        floor_short: String,
+        force_teleport: bool,
+    ) -> bool {
+        let jumped = force_teleport || self.world_map.is_teleport_jump(map_id, wx, wy);
+        let mut need_refresh = false;
+        if LocalCatalogManager::is_allowed_map_id(map_id) {
+            if jumped {
+                self.prefetch_viewport_tiles_async(map_id, Some(wx), Some(wy));
+            }
+            if map_id == 2 {
+                let cur_area = self.wm_selected_area_id.load(Ordering::Acquire);
+                if cur_area > 0
+                    && (jumped || self.world_map.is_following_player())
+                    && let Some((new_aid, _)) = self.maps_db().nearest_area_for_pos(2, wx, wy)
+                    && new_aid > 0
+                    && new_aid != cur_area
+                {
+                    self.wm_selected_area_id.store(new_aid, Ordering::Release);
+                    need_refresh = true;
+                }
+            }
+        }
+        if LocalCatalogManager::is_allowed_map_id(map_id)
+            && self.world_map.should_auto_switch_map(map_id, jumped)
+        {
+            self.wm_selected_map_id.store(map_id, Ordering::Release);
+            if map_id != 2 {
+                self.wm_selected_area_id.store(0, Ordering::Release);
+            }
+            *self
+                .wm_selected_pin_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            let lang = get_language();
+            self.local_catalog.ensure_map_loading_async(map_id, None);
+            self.label_catalog.prefetch_map_locale(map_id, Some(&lang));
+            self.prefetch_viewport_tiles_async(map_id, Some(wx), Some(wy));
+            need_refresh = true;
+        } else if let Some(viewed_mid) = self.world_map.needs_catalog_refresh()
+            && self.local_catalog.get_loaded_index(viewed_mid).is_some()
+        {
+            need_refresh = true;
+        }
+        self.world_map.update_player_ex(
+            map_id,
+            wx,
+            wy,
+            body_deg,
+            cam_deg,
+            is_ug,
+            floor_id,
+            floor_short,
+            jumped,
+        );
+        if need_refresh {
+            self.refresh_world_map_if_open();
+        }
+        need_refresh
+    }
+
+    pub fn build_world_map_snapshot(
+        &self,
+        viewed_map_id: i32,
+        selected_pin_id: Option<&str>,
+    ) -> gh_hud::world_map::WorldMapSnapshot {
+        use gh_hud::world_map::{
+            AreaChoice, HotkeyRow, MapChoice, PinCategoryGroup, PinCategoryItem,
+            RouteOverviewBadge, RouteSectionRow, RouteStopMarker, WorldMapPinDetail,
+            WorldMapSnapshot,
+        };
+        const MAX_WORLD_MAP_SNAPSHOT_PINS: usize = 25_000;
+
+        let map_id = if LocalCatalogManager::is_allowed_map_id(viewed_map_id) {
+            viewed_map_id
+        } else {
+            2
+        };
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let lang = cfg.language;
+        let engine_active = self.engine_active.load(Ordering::Acquire);
+        let pin_source_mode = self.pin_source_mode();
+
+        let (player_map_id, player_pos, player_body_deg, player_cam_deg, player_ug, player_fid, player_fshort) = {
+            let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref lp) = gs.last_pos {
+                let lat = lp.get("world_y").and_then(Value::as_f64);
+                let lng = lp.get("world_x").and_then(Value::as_f64);
+                let mid = lp.get("map_id").and_then(Value::as_i64).unwrap_or(2) as i32;
+                let bh = lp.get("body_heading").and_then(Value::as_f64);
+                let ch = lp.get("camera_heading").and_then(Value::as_f64);
+                let ug = lp.get("is_underground").and_then(Value::as_bool).unwrap_or(false);
+                let fid = lp.get("floor_id").and_then(Value::as_i64).map(|v| v as i32);
+                let fshort = lp
+                    .get("floor_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                (mid, lng.zip(lat), bh, ch, ug, fid, fshort)
+            } else {
+                (2, None, None, None, false, None, String::new())
+            }
+        };
+
+        let current_map_name = self.localized_map_name(map_id, "", &lang);
+        let player_map_name = self.localized_map_name(player_map_id, "", &lang);
+        let map_default_center = self.default_map_center(map_id);
+        let loaded_idx = self.local_catalog.get_loaded_index(map_id);
+        let loaded_tree = self.local_catalog.get_loaded_tree(map_id);
+        let catalog_available = loaded_idx.is_some() || loaded_tree.is_some();
+        let pin_index_bytes = self.local_catalog.loaded_pin_index_bytes();
+
+        let live_radar_pins: Option<Arc<Vec<RadarPin>>> = {
+            let g = self.radar_pins.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref()
+                .filter(|(rmid, _)| *rmid == map_id)
+                .map(|(_, list)| Arc::clone(list))
+        };
+        let active_provider = self.server.active_provider();
+        let live_web_labels = self.active_hoyolab_live_filters(map_id);
+        let live_foreign_meta = self.active_foreign_web_meta(map_id);
+        let live_web_overridden = self.is_live_web_filter_overridden(map_id);
+        let foreign_live_provider =
+            pin_source_mode == "browser_live" && !is_official_web_provider(&active_provider);
+        let offline_edited_map = self
+            .local_filters_edited_offline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&map_id);
+
+        let foreign_display_source: Option<(String, bool)> =
+            if foreign_live_provider && !live_web_overridden {
+                let has_live_or_cached = live_radar_pins.is_some()
+                    || live_foreign_meta.is_some()
+                    || self
+                        .foreign_pins_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pins_for_provider_map(&active_provider, map_id)
+                        .is_some()
+                    || self
+                        .nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pins()
+                        .iter()
+                        .any(|p| p.map_id == map_id);
+                has_live_or_cached.then(|| (active_provider.clone(), true))
+            } else {
+                self.resolve_offline_foreign_provider(map_id)
+                    .map(|prov| (prov, false))
+            };
+
+        let (
+            sync_provider,
+            sync_account_badge,
+            sync_baseline_count,
+            effective_marked_arc,
+            effective_marked_u64_arc,
+            sync_pending_ops,
+            sync_pending_overrides,
+            sync_mismatch,
+        ) = {
+            let mut j = self.sync_journal.lock().unwrap_or_else(|e| e.into_inner());
+            let active_acct = j.active_account().clone();
+            let eff_acct = match foreign_display_source.as_ref() {
+                Some((fprov, _)) => j.account_for_provider(fprov),
+                None => j.official_account(),
+            };
+            let (marked_str, marked_u64) = j.effective_marked_arcs(&eff_acct, map_id);
+            let pending_ov = j.pending_pin_overrides(&eff_acct, map_id);
+            let sum = j.diagnostics_summary(Self::current_epoch_ms());
+            let prov = active_acct.provider.as_str().to_owned();
+            let badge = if prov == "offline" || active_acct.account_hash == "local" {
+                format!("{prov}:local")
+            } else if active_acct.account_hash.len() > 14 {
+                format!(
+                    "{}…{}",
+                    &active_acct.account_hash[..active_acct.account_hash.len().min(12)],
+                    &active_acct.account_hash[active_acct.account_hash.len() - 4..]
+                )
+            } else {
+                active_acct.account_hash.clone()
+            };
+            let pending = sum.get("pending_ops").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let mismatch = sum
+                .get("flush_policy")
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str)
+                == Some("blocked_account_mismatch");
+            let baseline = marked_str.len();
+            (
+                prov,
+                badge,
+                baseline,
+                marked_str,
+                marked_u64,
+                pending,
+                pending_ov,
+                mismatch,
+            )
+        };
+
+        let (active_labels, presets, show_marked, explicitly_cleared_map) = {
+            let f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+            let names: Vec<String> = f
+                .presets
+                .iter()
+                .filter(|p| p.map_id == map_id)
+                .map(|p| p.name.clone())
+                .collect();
+            let labels = if foreign_display_source.is_some() {
+                std::collections::BTreeSet::new()
+            } else if let Some(ref live) = live_web_labels {
+                live.clone()
+            } else {
+                f.effective_active_labels(map_id)
+            };
+            (
+                labels,
+                names,
+                f.show_marked_on_radar,
+                f.explicitly_cleared_maps.contains(&map_id),
+            )
+        };
+        let (nav_state_gen, nav_collected_live) = {
+            let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            (nav.state_generation(), nav.collected_ids.clone())
+        };
+        let mut effective_marked_cow: std::borrow::Cow<'_, std::collections::BTreeSet<String>> =
+            std::borrow::Cow::Borrowed(&effective_marked_arc);
+        let mut effective_marked_u64_cow: std::borrow::Cow<'_, std::collections::HashSet<u64>> =
+            std::borrow::Cow::Borrowed(&effective_marked_u64_arc);
+        if pin_source_mode == "browser_live" && !nav_collected_live.is_empty() {
+            let s = effective_marked_cow.to_mut();
+            let u = effective_marked_u64_cow.to_mut();
+            for cid in &nav_collected_live {
+                if s.insert(cid.clone())
+                    && let Ok(n) = cid.parse::<u64>()
+                {
+                    u.insert(n);
+                }
+            }
+        }
+
+        let viewed_area_id = if map_id == 2 {
+            self.wm_selected_area_id.load(Ordering::Acquire).max(0)
+        } else {
+            0
+        };
+        let eff_area_u16 = (map_id == 2 && viewed_area_id > 0).then_some(viewed_area_id as u16);
+
+        if pin_source_mode == "browser_live"
+            && is_official_web_provider(&active_provider)
+            && let Some(ref rpins) = live_radar_pins
+        {
+            for rp in rpins.iter() {
+                if rp.marked {
+                    if !effective_marked_cow.contains(&rp.id) {
+                        effective_marked_cow.to_mut().insert(rp.id.clone());
+                        if let Ok(n) = rp.id.parse::<u64>() {
+                            effective_marked_u64_cow.to_mut().insert(n);
+                        }
+                    }
+                } else if effective_marked_cow.contains(&rp.id)
+                    && !sync_pending_overrides.contains_key(&rp.id)
+                    && !nav_collected_live.contains(&rp.id)
+                {
+                    effective_marked_cow.to_mut().remove(&rp.id);
+                    if let Ok(n) = rp.id.parse::<u64>() {
+                        effective_marked_u64_cow.to_mut().remove(&n);
+                    }
+                }
+            }
+        }
+        let effective_marked = &*effective_marked_cow;
+        let effective_marked_u64 = &*effective_marked_u64_cow;
+
+        let web_explicitly_empty =
+            live_web_labels.as_ref().is_some_and(std::collections::BTreeSet::is_empty);
+        let (filter_gen, journal_gen) = {
+            let feed = self.local_pin_feed.lock().unwrap_or_else(|e| e.into_inner());
+            (feed.filter_gen, feed.journal_gen)
+        };
+        let mode_code: u8 = match pin_source_mode {
+            "browser_live" => 1,
+            "browser_disconnected" => 2,
+            _ => 0,
+        };
+        let live_filter_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            active_labels.hash(&mut h);
+            active_provider.hash(&mut h);
+            sync_provider.hash(&mut h);
+            nav_state_gen.hash(&mut h);
+            web_explicitly_empty.hash(&mut h);
+            foreign_live_provider.hash(&mut h);
+            live_web_overridden.hash(&mut h);
+            foreign_display_source.hash(&mut h);
+            live_foreign_meta.hash(&mut h);
+            sync_pending_ops.hash(&mut h);
+            effective_marked_u64.len().hash(&mut h);
+            effective_marked.len().hash(&mut h);
+            if !nav_collected_live.is_empty() {
+                let mut sorted_nav: Vec<&str> =
+                    nav_collected_live.iter().map(String::as_str).collect();
+                sorted_nav.sort_unstable();
+                sorted_nav.hash(&mut h);
+            }
+            self.foreign_pins_cache_gen
+                .load(Ordering::Acquire)
+                .hash(&mut h);
+            explicitly_cleared_map.hash(&mut h);
+            offline_edited_map.hash(&mut h);
+            loaded_idx.as_ref().map_or(0usize, |i| i.pin_count()).hash(&mut h);
+            loaded_tree.is_some().hash(&mut h);
+            h.finish()
+        };
+        let pins_cache_key: WmPinsCacheKey = (
+            map_id,
+            viewed_area_id,
+            filter_gen,
+            journal_gen,
+            self.radar_pins_gen.load(Ordering::Acquire),
+            show_marked,
+            mode_code,
+            live_filter_hash,
+        );
+        let cached_entry = {
+            let g = self.wm_pins_cache.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref()
+                .filter(|(k, _)| *k == pins_cache_key)
+                .map(|(_, data)| data.clone())
+        };
+        let WmPinsCacheData {
+            pins: pins_arc,
+            collected_by_label,
+            collected_by_area,
+            total_by_area,
+            foreign_provider: cached_foreign_provider,
+            foreign_meta: cached_foreign_meta,
+        } = if let Some(hit) = cached_entry {
+            hit
+        } else {
+            let mut collected_by_label_map: std::collections::HashMap<u32, u32> =
+                std::collections::HashMap::new();
+            let mut collected_by_area_map: std::collections::HashMap<u16, u32> =
+                std::collections::HashMap::new();
+            let mut total_by_area_map: std::collections::HashMap<u16, u32> =
+                std::collections::HashMap::new();
+            if foreign_display_source.is_none()
+                && let Some(ref idx) = loaded_idx
+            {
+                for &pid in effective_marked_u64 {
+                    if let Some(pin) = idx.get_by_id(pid) {
+                        if eff_area_u16.is_none_or(|aid| pin.area_id == aid) {
+                            *collected_by_label_map.entry(pin.label_id).or_insert(0) += 1;
+                        }
+                        if map_id == 2 && pin.area_id > 0 && active_labels.contains(&pin.label_id) {
+                            *collected_by_area_map.entry(pin.area_id).or_insert(0) += 1;
+                        }
+                    }
+                }
+                if map_id == 2 && !active_labels.is_empty() {
+                    for cp in idx.query_matching_pins(&active_labels, None, true, |_| false, 25_000)
+                    {
+                        if cp.area_id > 0 {
+                            *total_by_area_map.entry(cp.area_id).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+
+            let mut raw_pins: Vec<RadarPin> = Vec::new();
+            let mut resolved_foreign_provider: Option<String> = None;
+            let mut resolved_foreign_meta: Option<ForeignWebMapMeta> = None;
+
+            if let Some((ref fprov, is_live_foreign)) = foreign_display_source {
+                resolved_foreign_provider = Some(fprov.clone());
+                let (mut source_pins, base_meta_opt): (Vec<RadarPin>, Option<ForeignWebMapMeta>) =
+                    if is_live_foreign {
+                        if let Some(ref rpins) = live_radar_pins {
+                            let meta = live_foreign_meta.clone().or_else(|| {
+                                self.foreign_pins_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .meta_for_provider_map(fprov, map_id)
+                            });
+                            ((**rpins).clone(), meta)
+                        } else if live_foreign_meta
+                            .as_ref()
+                            .is_some_and(|m| m.explicitly_empty)
+                        {
+                            (Vec::new(), live_foreign_meta.clone())
+                        } else if let Some((cpins, cmeta)) =
+                            self.cached_web_pins_for_provider_with_marks(fprov, map_id)
+                        {
+                            (cpins, live_foreign_meta.clone().or(cmeta))
+                        } else {
+                            let nav = self
+                                .nav_controller
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let npins: Vec<RadarPin> = nav
+                                .pins()
+                                .into_iter()
+                                .filter(|p| p.map_id == map_id)
+                                .take(MAX_WORLD_MAP_SNAPSHOT_PINS)
+                                .map(|p| RadarPin {
+                                    id: p.id.clone(),
+                                    lat: p.lat,
+                                    lng: p.lng,
+                                    label_id: p.label_id.unwrap_or(0) as i32,
+                                    icon_url: p.icon_url.clone().filter(|u| !u.is_empty()),
+                                    floor_id: p.floor_id.clone(),
+                                    marked: nav.collected_ids.contains(&p.id),
+                                    is_underground: p.is_underground,
+                                    icon_sign: 0,
+                                    z_level: 0,
+                                    category: p.category.clone(),
+                                })
+                                .collect();
+                            (npins, live_foreign_meta.clone())
+                        }
+                    } else if let Some((cpins, cmeta)) =
+                        self.cached_web_pins_for_provider_with_marks(fprov, map_id)
+                    {
+                        (cpins, cmeta)
+                    } else {
+                        (Vec::new(), None)
+                    };
+
+                if is_live_foreign {
+                    let mut total_delta: i64 = 0;
+                    let mut cat_deltas: std::collections::HashMap<String, i64> =
+                        std::collections::HashMap::new();
+                    for p in &mut source_pins {
+                        let was = p.marked;
+                        let mut now_marked = was;
+                        if let Some(&ov) = sync_pending_overrides.get(&p.id) {
+                            now_marked = ov;
+                        } else if nav_collected_live.contains(&p.id) {
+                            now_marked = true;
+                        }
+                        if now_marked != was {
+                            p.marked = now_marked;
+                            let d = if now_marked { 1i64 } else { -1i64 };
+                            total_delta += d;
+                            let cname = p.category.trim();
+                            if !cname.is_empty() {
+                                *cat_deltas.entry(cname.to_owned()).or_insert(0) += d;
+                            }
+                        }
+                    }
+                    let meta = match base_meta_opt {
+                        Some(mut m) => {
+                            if total_delta != 0 {
+                                m.marked_visible = (i64::from(m.marked_visible) + total_delta)
+                                    .clamp(0, i64::from(m.total_visible))
+                                    as u32;
+                                for c in &mut m.categories {
+                                    if let Some(&cd) = cat_deltas.get(&c.name) {
+                                        c.collected_count = (i64::from(c.collected_count) + cd)
+                                            .clamp(0, i64::from(c.total_count))
+                                            as u32;
+                                    }
+                                }
+                            }
+                            m
+                        }
+                        None => ForeignWebMapMeta::from_pins(&source_pins, source_pins.is_empty()),
+                    };
+                    resolved_foreign_meta = Some(meta);
+                } else {
+                    resolved_foreign_meta = Some(
+                        base_meta_opt
+                            .unwrap_or_else(|| ForeignWebMapMeta::from_pins(&source_pins, false)),
+                    );
+                }
+
+                raw_pins = source_pins
+                    .into_iter()
+                    .filter(|p| show_marked || !p.marked)
+                    .take(MAX_WORLD_MAP_SNAPSHOT_PINS)
+                    .collect();
+            } else {
+                let use_live_radar_exact = pin_source_mode == "browser_live"
+                    && is_official_web_provider(&active_provider)
+                    && !live_web_overridden
+                    && eff_area_u16.is_none()
+                    && !web_explicitly_empty
+                    && live_radar_pins
+                        .as_ref()
+                        .is_some_and(|rp| !rp.is_empty() && rp.len() < 1_950);
+                if use_live_radar_exact
+                    && let Some(ref rpins) = live_radar_pins
+                {
+                    let mut seen_ids = std::collections::HashSet::with_capacity(rpins.len());
+                    for rp in rpins.iter() {
+                        let is_marked = rp.marked || effective_marked.contains(&rp.id);
+                        if (!is_marked || (show_marked && loaded_idx.is_none()))
+                            && seen_ids.insert(rp.id.clone())
+                        {
+                            let mut cloned = rp.clone();
+                            cloned.marked = is_marked;
+                            raw_pins.push(cloned);
+                        }
+                    }
+                    if show_marked
+                        && let Some(ref idx) = loaded_idx
+                        && !active_labels.is_empty()
+                    {
+                        for cp in idx.query_matching_pins(
+                            &active_labels,
+                            eff_area_u16,
+                            true,
+                            |_| false,
+                            MAX_WORLD_MAP_SNAPSHOT_PINS,
+                        ) {
+                            if !effective_marked_u64.contains(&cp.id) {
+                                continue;
+                            }
+                            let pid_str = cp.id.to_string();
+                            if !seen_ids.insert(pid_str.clone()) {
+                                continue;
+                            }
+                            let cat_name = loaded_tree
+                                .as_ref()
+                                .and_then(|t| t.lookup_name(cp.label_id))
+                                .unwrap_or("")
+                                .to_owned();
+                            let icon_url = loaded_tree
+                                .as_ref()
+                                .and_then(|t| t.lookup_icon_url(cp.label_id))
+                                .map(str::to_owned);
+                            raw_pins.push(RadarPin {
+                                id: pid_str,
+                                lat: f64::from(cp.lat),
+                                lng: f64::from(cp.lng),
+                                label_id: cp.label_id as i32,
+                                icon_url,
+                                floor_id: (cp.floor_id != 0).then(|| cp.floor_id.to_string()),
+                                marked: true,
+                                is_underground: cp.is_underground(),
+                                icon_sign: i32::from(cp.icon_sign()),
+                                z_level: i32::from(cp.z_level()),
+                                category: cat_name,
+                            });
+                        }
+                    }
+                } else if pin_source_mode != "browser_disconnected"
+                    && let Some(ref idx) = loaded_idx
+                    && !active_labels.is_empty()
+                {
+                    for cp in idx.query_matching_pins(
+                        &active_labels,
+                        eff_area_u16,
+                        show_marked,
+                        |id| effective_marked_u64.contains(&id),
+                        MAX_WORLD_MAP_SNAPSHOT_PINS,
+                    ) {
+                        let marked = effective_marked_u64.contains(&cp.id);
+                        let pid_str = cp.id.to_string();
+                        let cat_name = loaded_tree
+                            .as_ref()
+                            .and_then(|t| t.lookup_name(cp.label_id))
+                            .unwrap_or("")
+                            .to_owned();
+                        let icon_url = loaded_tree
+                            .as_ref()
+                            .and_then(|t| t.lookup_icon_url(cp.label_id))
+                            .map(str::to_owned);
+                        raw_pins.push(RadarPin {
+                            id: pid_str,
+                            lat: f64::from(cp.lat),
+                            lng: f64::from(cp.lng),
+                            label_id: cp.label_id as i32,
+                            icon_url,
+                            floor_id: (cp.floor_id != 0).then(|| cp.floor_id.to_string()),
+                            marked,
+                            is_underground: cp.is_underground(),
+                            icon_sign: i32::from(cp.icon_sign()),
+                            z_level: i32::from(cp.z_level()),
+                            category: cat_name,
+                        });
+                    }
+                }
+                if raw_pins.is_empty() && !web_explicitly_empty {
+                    if pin_source_mode == "browser_live"
+                        && !live_web_overridden
+                        && let Some(ref rpins) = live_radar_pins
+                    {
+                        raw_pins = rpins
+                            .iter()
+                            .filter(|p| show_marked || !p.marked)
+                            .take(MAX_WORLD_MAP_SNAPSHOT_PINS)
+                            .cloned()
+                            .collect();
+                    } else if pin_source_mode == "browser_live" && !live_web_overridden {
+                        let nav = self
+                            .nav_controller
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        raw_pins = nav
+                            .pins()
+                            .into_iter()
+                            .filter(|p| p.map_id == map_id)
+                            .filter(|p| show_marked || !nav.collected_ids.contains(&p.id))
+                            .take(MAX_WORLD_MAP_SNAPSHOT_PINS)
+                            .map(|p| RadarPin {
+                                id: p.id.clone(),
+                                lat: p.lat,
+                                lng: p.lng,
+                                label_id: p.label_id.unwrap_or(0) as i32,
+                                icon_url: p.icon_url.clone().filter(|u| !u.is_empty()),
+                                floor_id: p.floor_id.clone(),
+                                marked: nav.collected_ids.contains(&p.id),
+                                is_underground: p.is_underground,
+                                icon_sign: 0,
+                                z_level: 0,
+                                category: p.category.clone(),
+                            })
+                            .collect();
+                    } else if pin_source_mode == "no_browser_local"
+                        && !explicitly_cleared_map
+                        && !offline_edited_map
+                        && let Some((_prov, cached_pins)) =
+                            self.cached_web_pins_with_marks(map_id, true)
+                    {
+                        raw_pins = cached_pins
+                            .into_iter()
+                            .filter(|p| show_marked || !p.marked)
+                            .take(MAX_WORLD_MAP_SNAPSHOT_PINS)
+                            .collect();
+                    }
+                }
+            }
+            let built = WmPinsCacheData {
+                pins: Arc::new(raw_pins),
+                collected_by_label: Arc::new(collected_by_label_map),
+                collected_by_area: Arc::new(collected_by_area_map),
+                total_by_area: Arc::new(total_by_area_map),
+                foreign_provider: resolved_foreign_provider,
+                foreign_meta: resolved_foreign_meta,
+            };
+            *self.wm_pins_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((pins_cache_key, built.clone()));
+            built
+        };
+
+        let mut region_collected: u32 = 0;
+        let mut region_total: u32 = 0;
+        let label_counts = loaded_idx
+            .as_ref()
+            .map(|i| i.label_counts_for_area(eff_area_u16));
+        let labels_snapshot = self.label_catalog.labels_map(map_id, Some(&lang));
+        let mut groups = Vec::new();
+        if let Some(ref fmeta) = cached_foreign_meta {
+            region_collected = fmeta.marked_visible.min(fmeta.total_visible);
+            region_total = fmeta.total_visible;
+            if !fmeta.categories.is_empty() {
+                let fgroup_name = match cached_foreign_provider.as_deref() {
+                    Some("appsample") => "AppSample",
+                    Some("kongying") => "Kongying",
+                    _ => "Web Map",
+                };
+                let fitems: Vec<PinCategoryItem> = fmeta
+                    .categories
+                    .iter()
+                    .map(|c| PinCategoryItem {
+                        label_id: 0,
+                        name: c.name.clone(),
+                        alt_name: c.name.clone(),
+                        total_count: c.total_count,
+                        collected_count: c.collected_count,
+                        selected: true,
+                    })
+                    .collect();
+                groups.push(PinCategoryGroup {
+                    group_id: 0,
+                    name: fgroup_name.to_owned(),
+                    items: fitems,
+                });
+            }
+        }
+        if let Some(ref tree) = loaded_tree {
+            for root in &tree.roots {
+                let root_name = labels_snapshot
+                    .as_ref()
+                    .and_then(|m| m.get(&(root.id as i32)).cloned())
+                    .unwrap_or_else(|| root.name.clone());
+                let mut items = Vec::new();
+                if root.children.is_empty() {
+                    let tot = label_counts
+                        .as_ref()
+                        .and_then(|m| m.get(&root.id).copied())
+                        .unwrap_or(0);
+                    let col = collected_by_label.get(&root.id).copied().unwrap_or(0);
+                    let selected = active_labels.contains(&root.id);
+                    if selected {
+                        region_collected = region_collected.saturating_add(col.min(tot));
+                        region_total = region_total.saturating_add(tot);
+                    }
+                    if label_counts.is_some() && tot == 0 && (map_id != 2 || !selected) {
+                        continue;
+                    }
+                    let loc = labels_snapshot
+                        .as_ref()
+                        .and_then(|m| m.get(&(root.id as i32)).cloned())
+                        .unwrap_or_else(|| root.name.clone());
+                    items.push(PinCategoryItem {
+                        label_id: root.id,
+                        name: loc,
+                        alt_name: root.name.clone(),
+                        total_count: tot,
+                        collected_count: col,
+                        selected,
+                    });
+                } else {
+                    for child in &root.children {
+                        let tot = label_counts
+                            .as_ref()
+                            .and_then(|m| m.get(&child.id).copied())
+                            .unwrap_or(0);
+                        let col = collected_by_label.get(&child.id).copied().unwrap_or(0);
+                        let selected = active_labels.contains(&child.id);
+                        if selected {
+                            region_collected = region_collected.saturating_add(col.min(tot));
+                            region_total = region_total.saturating_add(tot);
+                        }
+                        if label_counts.is_some() && tot == 0 && (map_id != 2 || !selected) {
+                            continue;
+                        }
+                        let loc = labels_snapshot
+                            .as_ref()
+                            .and_then(|m| m.get(&(child.id as i32)).cloned())
+                            .unwrap_or_else(|| child.name.clone());
+                        items.push(PinCategoryItem {
+                            label_id: child.id,
+                            name: loc,
+                            alt_name: child.name.clone(),
+                            total_count: tot,
+                            collected_count: col,
+                            selected,
+                        });
+                    }
+                }
+                if !items.is_empty() {
+                    groups.push(PinCategoryGroup {
+                        group_id: root.id,
+                        name: root_name,
+                        items,
+                    });
+                }
+            }
+        }
+
+        let areas: Vec<AreaChoice> = {
+            let db = self.maps_db();
+            let mut out = Vec::new();
+            if let Some(m2) = db.map(2) {
+                for a in &m2.areas {
+                    if a.id <= 0 {
+                        continue;
+                    }
+                    let mut sx = 0.0f64;
+                    let mut sy = 0.0f64;
+                    let mut cnt = 0usize;
+                    for wp in m2.waypoints.iter().filter(|w| w.area_id == a.id) {
+                        if wp.x_pos.is_finite() && wp.y_pos.is_finite() {
+                            sx += wp.x_pos;
+                            sy += wp.y_pos;
+                            cnt += 1;
+                        }
+                    }
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let raw_lbl = if !a.name.trim().is_empty() {
+                        a.name.as_str()
+                    } else {
+                        a.name_en
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_default()
+                    };
+                    let label = self
+                        .localize_area(2, Some(a.id), (!raw_lbl.is_empty()).then_some(raw_lbl), &lang)
+                        .or_else(|| (!raw_lbl.is_empty()).then(|| raw_lbl.to_owned()))
+                        .unwrap_or_else(|| format!("Area {}", a.id));
+                    let aid_u16 = a.id.clamp(0, i32::from(u16::MAX)) as u16;
+                    out.push(AreaChoice {
+                        area_id: a.id,
+                        label,
+                        center_wx: sx / cnt as f64,
+                        center_wy: sy / cnt as f64,
+                        collected_count: collected_by_area.get(&aid_u16).copied().unwrap_or(0),
+                        total_count: total_by_area.get(&aid_u16).copied().unwrap_or(0),
+                    });
+                }
+                out.sort_by_key(|a| a.area_id);
+            }
+            out
+        };
+        let current_region_label = if map_id == 2 && viewed_area_id > 0 {
+            areas
+                .iter()
+                .find(|a| a.area_id == viewed_area_id)
+                .map(|a| a.label.clone())
+                .unwrap_or_else(|| current_map_name.clone())
+        } else {
+            current_map_name.clone()
+        };
+        let (overlay, locked_id) = {
+            let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            let ov = build_radar_route_overlay(&mut nav, map_id, &pins_arc);
+            let lid = nav.locked_target_pin().map(|p| p.id.clone());
+            (ov, lid)
+        };
+        let focused_label_ids: std::collections::BTreeSet<u32> = overlay
+            .focus_keys
+            .iter()
+            .filter_map(|k| k.strip_prefix("id:").and_then(|s| s.parse::<u32>().ok()))
+            .collect();
+        let target_display_name = overlay.target.as_ref().map(|tgt| {
+            let nav_name = self
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_pin(&tgt.id)
+                .map(|p| self.resolve_pin_display_name(p, &lang));
+            if let Some(n) = nav_name {
+                return n;
+            }
+            let (lid_opt, cat_fb) = pins_arc
+                .iter()
+                .find(|p| p.id == tgt.id)
+                .map(|p| (Some(p.label_id), p.category.clone()))
+                .or_else(|| {
+                    loaded_idx.as_ref().and_then(|idx| {
+                        tgt.id
+                            .parse::<u64>()
+                            .ok()
+                            .and_then(|id| idx.get_by_id(id))
+                            .map(|cp| (Some(cp.label_id as i32), String::new()))
+                    })
+                })
+                .unwrap_or((None, String::new()));
+            let cat = self
+                .label_catalog
+                .get_label(map_id, lid_opt, Some(&lang))
+                .or_else(|| {
+                    lid_opt.and_then(|lid| {
+                        loaded_tree
+                            .as_ref()
+                            .and_then(|t| t.lookup_name(lid as u32).map(str::to_owned))
+                    })
+                })
+                .unwrap_or(cat_fb);
+            if cat.is_empty() {
+                format!("#{}", tgt.id)
+            } else {
+                format!("{cat} #{}", tgt.id)
+            }
+        });
+        let (has_tracker, tracker_locked) = match self.tracker.try_lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some((tr, _)) => {
+                    let locked = tr.manual_floor_locked();
+                    self.wm_last_manual_floor_locked
+                        .store(locked, Ordering::Relaxed);
+                    (true, locked)
+                }
+                None => (false, false),
+            },
+            Err(std::sync::TryLockError::WouldBlock) => {
+                (true, self.wm_last_manual_floor_locked.load(Ordering::Relaxed))
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => match e.into_inner().as_ref() {
+                Some((tr, _)) => {
+                    let locked = tr.manual_floor_locked();
+                    self.wm_last_manual_floor_locked
+                        .store(locked, Ordering::Relaxed);
+                    (true, locked)
+                }
+                None => (false, false),
+            },
+        };
+        let manual_floor_locked = tracker_locked
+            || (!has_tracker
+                && self
+                    .floor_cycle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some());
+        let manual_floor_label = if manual_floor_locked {
+            player_fshort.clone()
+        } else {
+            String::new()
+        };
+        let route_legs = Arc::new(overlay.route_legs.unwrap_or_default());
+
+        let selected_pin_detail = selected_pin_id.and_then(|pid| {
+            let cp = loaded_idx
+                .as_ref()
+                .and_then(|i| pid.parse::<u64>().ok().and_then(|id| i.get_by_id(id)));
+            let rp = overlay.pins.iter().find(|p| p.id == pid).or_else(|| pins_arc.iter().find(|p| p.id == pid));
+            let nav_pin_fb = if cp.is_none() && rp.is_none() {
+                self.nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_pin(pid)
+                    .cloned()
+            } else {
+                None
+            };
+            let (lat, lng, label_id, is_ug, fid_str, marked, cat, direct_note, direct_video) = if let Some(c) = cp {
+                let name = labels_snapshot
+                    .as_ref()
+                    .and_then(|m| m.get(&(c.label_id as i32)).cloned())
+                    .or_else(|| loaded_tree.as_ref().and_then(|t| t.lookup_name(c.label_id).map(str::to_owned)))
+                    .unwrap_or_default();
+                (
+                    f64::from(c.lat),
+                    f64::from(c.lng),
+                    c.label_id as i32,
+                    c.is_underground(),
+                    if c.floor_id != 0 { c.floor_id.to_string() } else { String::new() },
+                    effective_marked.contains(pid),
+                    name,
+                    String::new(),
+                    None,
+                )
+            } else if let Some(r) = rp {
+                (
+                    r.lat,
+                    r.lng,
+                    r.label_id,
+                    r.is_underground,
+                    r.floor_id.clone().unwrap_or_default(),
+                    r.marked,
+                    r.category.clone(),
+                    String::new(),
+                    None,
+                )
+            } else {
+                let np = nav_pin_fb?;
+                (
+                    np.lat,
+                    np.lng,
+                    np.label_id.unwrap_or(0) as i32,
+                    np.is_underground,
+                    np.floor_id.clone().unwrap_or_default(),
+                    self.nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .collected_ids
+                        .contains(&np.id),
+                    np.category.clone(),
+                    np.description.clone(),
+                    (!np.video_url.trim().is_empty()).then(|| np.video_url.clone()),
+                )
+            };
+            let title = if cat.is_empty() {
+                format!("#{pid}")
+            } else {
+                format!("{cat} #{pid}")
+            };
+            let fid_num = fid_str.parse::<i32>().ok();
+            let floor_name = if is_ug || fid_num.is_some() {
+                let loc = self.localize_floor(
+                    map_id,
+                    fid_num,
+                    "",
+                    (!fid_str.is_empty()).then_some(fid_str.as_str()),
+                    false,
+                    &lang,
+                );
+                loc.full.filter(|s| !s.is_empty()).unwrap_or(loc.short)
+            } else {
+                String::new()
+            };
+            let cached_guide = if cfg.nav_hud_guide_source == "community" {
+                if self.guide_fetcher.has_community_source(pid) {
+                    self.guide_fetcher.get_cached(pid, Some(&lang))
+                } else {
+                    self.resolve_world_map_nav_pin(map_id, pid)
+                        .and_then(|np| self.find_nearby_appsample_guide_pin(&np))
+                        .and_then(|(as_id, _, _)| self.guide_fetcher.get_cached(&as_id, Some(&lang)))
+                        .or_else(|| self.guide_fetcher.get_cached(pid, Some(&lang)))
+                }
+            } else {
+                self.guide_fetcher.get_cached(pid, Some(&lang))
+            };
+            let loading = self.guide_fetcher.is_loading(pid, Some(&lang));
+            let guide_text = cached_guide
+                .as_ref()
+                .map(|g| g.description.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(direct_note);
+            let guide_video_url = cached_guide
+                .as_ref()
+                .and_then(|g| g.video_url.clone())
+                .or(direct_video);
+            Some(WorldMapPinDetail {
+                pin_id: pid.to_owned(),
+                map_id,
+                label_id,
+                title,
+                category: cat,
+                lat,
+                lng,
+                is_underground: is_ug,
+                floor_name,
+                marked,
+                locked: locked_id.as_deref() == Some(pid),
+                guide_loading: loading && cached_guide.is_none(),
+                guide_text,
+                guide_image_bytes: cached_guide.as_ref().and_then(|g| g.image_bytes.clone()),
+                guide_video_url,
+                guide_suggestion: cached_guide.as_ref().and_then(|g| g.suggestion),
+            })
+        });
+
+        let (mut raw_saved_routes, last_diag_folder, map_file_cached) = self.cached_wm_disk_meta();
+        let maps: Vec<MapChoice> = WORLD_MAP_IDS
+            .into_iter()
+            .enumerate()
+            .map(|(idx, id)| MapChoice {
+                map_id: id,
+                label: Self::localized_short_map_name(id, &lang).to_owned(),
+                cached: self.local_catalog.get_loaded_index(id).is_some()
+                    || map_file_cached[idx],
+            })
+            .collect();
+
+        let hk_actions = [
+            ("world_map_toggle", "ui.wm.hk.world_map_toggle"),
+            ("nav_mark", "ui.wm.hk.nav_mark"),
+            ("nav_undo", "ui.wm.hk.nav_undo"),
+            ("nav_next", "ui.wm.hk.nav_next"),
+            ("nav_guide", "ui.wm.hk.nav_guide"),
+            ("nav_guide_next", "ui.wm.hk.nav_guide_next"),
+            ("nav_toggle", "ui.wm.hk.nav_toggle"),
+            ("radar_toggle", "ui.wm.hk.radar_toggle"),
+            ("nav_unlock", "ui.wm.hk.nav_unlock"),
+            ("nav_layout", "ui.wm.hk.nav_layout"),
+            ("route_prev", "ui.wm.hk.route_prev"),
+            ("route_next", "ui.wm.hk.route_next"),
+            ("route_stop", "ui.wm.hk.route_stop"),
+            ("nav_detour", "ui.wm.hk.nav_detour"),
+            ("nav_floor", "ui.wm.hk.nav_floor"),
+            ("switch", "ui.wm.hk.switch"),
+            ("debug", "ui.wm.hk.debug"),
+        ];
+        let mut bindings_map = std::collections::BTreeMap::new();
+        for (act, _) in &hk_actions {
+            bindings_map.insert((*act).to_owned(), self.hotkey_mgr.get_hotkey_str(act));
+        }
+        let hk_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bindings_map.hash(&mut h);
+            lang.hash(&mut h);
+            cfg.hotkey_suppress_conflicts.hash(&mut h);
+            h.finish()
+        };
+        let cached_hk = {
+            let wr = self.wm_routes.lock().unwrap_or_else(|e| e.into_inner());
+            wr.cached_hotkeys
+                .as_ref()
+                .filter(|c| c.key_hash == hk_hash && c.at.elapsed() < std::time::Duration::from_secs(30))
+                .map(|c| c.rows.clone())
+        };
+        let hotkeys: Vec<HotkeyRow> = if let Some(rows) = cached_hk {
+            rows
+        } else {
+            let conflict_report = self
+                .conflict_advisor
+                .analyze_all(&bindings_map, &lang, cfg.hotkey_suppress_conflicts);
+            let actions_json = conflict_report.get("actions").and_then(Value::as_object);
+            let rows: Vec<HotkeyRow> = hk_actions
+                .iter()
+                .map(|(act, key)| {
+                    let binding = bindings_map.get(*act).cloned().unwrap_or_default();
+                    let entry = actions_json.and_then(|m| m.get(*act));
+                    let sev = entry
+                        .and_then(|v| v.get("severity"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("ok");
+                    let conflict_hint = entry
+                        .and_then(|v| v.get("conflicts"))
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|c| c.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    HotkeyRow {
+                        action: (*act).to_owned(),
+                        label: t_lang(key, Some(&lang), &[]),
+                        binding,
+                        severity: sev.to_owned(),
+                        conflict_hint,
+                    }
+                })
+                .collect();
+            self.wm_routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cached_hotkeys = Some(WmHotkeysCache {
+                at: Instant::now(),
+                key_hash: hk_hash,
+                rows: rows.clone(),
+            });
+            rows
+        };
+
+        let (
+            active_route_title,
+            route_section_idx,
+            route_section_count,
+            route_section_color,
+            route_section_done,
+            route_section_total,
+            route_done,
+            route_total,
+            route_sections,
+            route_active_stops,
+            route_overview_badges,
+            route_teleport_leg,
+        ) = {
+            let now_ms = Self::current_epoch_ms();
+            let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((doc, sec_idx)) = nav.active_route_doc().map(|(d, i)| (d.clone(), i)) {
+                let sec_cnt = doc.sections.len();
+                let mut total = 0usize;
+                let mut done = 0usize;
+                let mut sec_rows = Vec::with_capacity(sec_cnt);
+                let mut overview_badges = Vec::new();
+                let mut active_stops = Vec::new();
+                let mut sec_color = [0x38, 0xBD, 0xF8, 0xFF];
+                let mut sec_done = 0usize;
+                let mut sec_total = 0usize;
+                let mut tp_leg = None;
+                let status_val = nav.route_status_json();
+                let is_repeatable = status_val
+                    .get("is_repeatable_farm")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let respawn_ms = status_val
+                    .get("respawn_hours")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(48)
+                    .saturating_mul(3_600_000);
+                let completed_map: std::collections::HashMap<usize, u64> = status_val
+                    .get("sections_summary")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| {
+                                let i = v.get("index").and_then(Value::as_u64)? as usize;
+                                let ts = v.get("last_completed_at_ms").and_then(Value::as_u64).unwrap_or(0);
+                                Some((i, ts))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                for (si, sec) in doc.sections.iter().enumerate() {
+                    let s_col = parse_hex_rgba(&sec.color, 255);
+                    let mut st_total = 0usize;
+                    let mut st_done = 0usize;
+                    let mut collect_stops = Vec::new();
+                    for stop in &sec.stops {
+                        if stop.kind == RouteStopKind::Collectible {
+                            st_total += 1;
+                            let is_d = nav.is_route_stop_done_in_section(si, &stop.id);
+                            if is_d {
+                                st_done += 1;
+                            }
+                            collect_stops.push((stop, is_d));
+                        }
+                    }
+                    total += st_total;
+                    done += st_done;
+                    let last_ms = completed_map.get(&si).copied().unwrap_or(0);
+                    let is_resp = is_repeatable && last_ms > 0 && now_ms.saturating_sub(last_ms) >= respawn_ms;
+                    sec_rows.push(RouteSectionRow {
+                        index: si,
+                        name: if sec.name.trim().is_empty() {
+                            format!("Section {}", si + 1)
+                        } else {
+                            sec.name.clone()
+                        },
+                        color_rgba: s_col,
+                        done: st_done,
+                        total: st_total,
+                        enabled: !sec.disabled,
+                        last_completed_at_ms: last_ms,
+                        is_respawned: is_resp,
+                    });
+                    if si == sec_idx {
+                        sec_color = s_col;
+                        sec_done = st_done;
+                        sec_total = st_total;
+                        if doc.map_id == map_id {
+                            for (idx_s, (stop, is_d)) in collect_stops.iter().enumerate() {
+                                active_stops.push(RouteStopMarker {
+                                    step: idx_s + 1,
+                                    pin_id: stop.id.clone(),
+                                    lat: stop.lat,
+                                    lng: stop.lng,
+                                    done: *is_d,
+                                });
+                            }
+                            if let Some(ref anchor) = sec.anchor_teleport
+                                && let Some((first, _)) = collect_stops.first()
+                                && (anchor.lat - first.lat).hypot(anchor.lng - first.lng) > 12.0
+                            {
+                                tp_leg = Some(((anchor.lng, anchor.lat), (first.lng, first.lat)));
+                            }
+                        }
+                    } else if doc.map_id == map_id
+                        && let Some((mid_stop, _)) = collect_stops.get(collect_stops.len() / 2)
+                    {
+                        overview_badges.push(RouteOverviewBadge {
+                            section_index: si,
+                            lat: mid_stop.lat,
+                            lng: mid_stop.lng,
+                            color_rgba: s_col,
+                            enabled: !sec.disabled,
+                        });
+                    }
+                }
+                (
+                    Some(doc.title.clone()),
+                    sec_idx,
+                    sec_cnt,
+                    sec_color,
+                    sec_done,
+                    sec_total,
+                    done,
+                    total,
+                    sec_rows,
+                    active_stops,
+                    overview_badges,
+                    tp_leg,
+                )
+            } else {
+                (
+                    None,
+                    0,
+                    0,
+                    [0x38, 0xBD, 0xF8, 0xFF],
+                    0,
+                    0,
+                    0,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+            }
+        };
+        {
+            let (active_fname, active_key, progress_map) = {
+                let rs = self.route_state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    rs.active_library_filename.clone(),
+                    rs.active_route_key.clone(),
+                    rs.persisted_state.progress_by_key.clone(),
+                )
+            };
+            for r in &mut raw_saved_routes {
+                r.is_active = active_fname.as_deref() == Some(r.filename.as_str())
+                    || active_key.as_deref() == Some(r.filename.as_str());
+                if let Some(entry) = progress_map.get(&r.filename) {
+                    r.done_count = entry.collected_ids.len().min(r.collectible_count);
+                    r.last_used_ms = entry.updated_at_ms;
+                }
+            }
+            raw_saved_routes.sort_by_key(|r| std::cmp::Reverse((r.is_active, r.last_used_ms)));
+        }
+        let saved_route_rows: Vec<gh_hud::world_map::SavedRouteRow> = raw_saved_routes
+            .into_iter()
+            .map(|r| gh_hud::world_map::SavedRouteRow {
+                filename: r.filename,
+                title: r.title,
+                map_id: r.map_id,
+                section_count: r.section_count,
+                done_count: r.done_count,
+                collectible_count: r.collectible_count,
+                is_active: r.is_active,
+            })
+            .collect();
+        let saved_routes: Vec<(String, String)> = saved_route_rows
+            .iter()
+            .take(6)
+            .map(|r| (r.filename.clone(), r.title.clone()))
+            .collect();
+        let wr_snap = self.wm_routes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+        let available_floors: Vec<(i32, String)> = {
+            let db = self.maps_db();
+            let mut records = if player_map_id == map_id
+                && let Some((px, py)) = player_pos
+            {
+                db.find_overlapping_floors(map_id, px, py, 220.0)
+            } else {
+                db.floor_overlays_for_map(map_id)
+            };
+            records.sort_by_key(|r| (r.group_id, r.floor_id));
+            let mut seen = std::collections::BTreeMap::new();
+            for rec in records {
+                if rec.floor_id != 0 && !seen.contains_key(&rec.floor_id) {
+                    let hoyo_raw = (!rec.floor_name.trim().is_empty())
+                        .then_some(rec.floor_name.as_str());
+                    let lbl = self
+                        .localize_floor(map_id, Some(rec.floor_id), "", hoyo_raw, true, &lang)
+                        .short;
+                    seen.insert(rec.floor_id, lbl);
+                    if seen.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+            seen.into_iter().collect()
+        };
+
+        let snapshot_rev = self.wm_snapshot_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let uipi_mismatch = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .uipi_status
+            .as_ref()
+            .is_some_and(|u| u.mismatch);
+        let autostart = self.autostart_status_nonblocking();
+        let upd_snap = self.updater.status_summary_json(&cfg.app_update_mode);
+        let app_update_available = upd_snap
+            .get("has_update")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let app_update_label = app_update_available
+            .then(|| {
+                upd_snap
+                    .get("latest_version")
+                    .and_then(Value::as_str)
+                    .map(|v| format!("↑ v{}", v.trim_start_matches(['v', 'V'])))
+            })
+            .flatten();
+        let lan_info = self.lan_companion.get_connection_info();
+        let lan_url = lan_info.url;
+
+        let active_web_provider = if pin_source_mode == "browser_live" {
+            active_provider.clone()
+        } else {
+            String::new()
+        };
+        let web_filter_overridden = live_web_overridden;
+        WorldMapSnapshot {
+            snapshot_rev,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            lang,
+            engine_active,
+            pin_source_mode: pin_source_mode.to_owned(),
+            active_web_provider,
+            web_filter_overridden,
+            viewed_map_id: map_id,
+            viewed_area_id,
+            current_region_label,
+            region_collected,
+            region_total,
+            current_map_name,
+            player_map_name,
+            map_default_center,
+            maps,
+            areas,
+            show_waypoints: self.wm_show_waypoints.load(Ordering::Acquire),
+            catalog_loading: self.local_catalog.is_loading(map_id),
+            catalog_available,
+            pin_index_bytes,
+            groups,
+            presets,
+            show_marked,
+            player_map_id,
+            player_pos,
+            player_body_deg,
+            player_cam_deg,
+            player_is_underground: player_ug,
+            player_floor_id: player_fid,
+            player_floor_short: player_fshort,
+            available_floors,
+            pins: overlay.pins,
+            excluded_ids: overlay.excluded_ids,
+            focus_keys: overlay.focus_keys,
+            target: overlay.target,
+            target_display_name,
+            route_anchor: overlay.route_anchor,
+            route_legs,
+            selected_pin_detail,
+            manual_floor_locked,
+            manual_floor_label,
+            focused_label_ids,
+            sync_provider,
+            sync_account_badge,
+            sync_baseline_count,
+            sync_pending_ops,
+            sync_mismatch,
+            no_browser_fallback_enabled: cfg.no_browser_fallback_enabled,
+            auto_sync_m: cfg.auto_sync_m,
+            minimap_tracking_enabled: cfg.minimap_tracking,
+            nav_hud_enabled: cfg.nav_hud_enabled,
+            nav_hud_position: cfg.nav_hud_position,
+            guide_enabled: cfg.nav_hud_guide_video_enabled,
+            guide_zoom_mode: cfg.nav_hud_guide_zoom_mode,
+            guide_source: cfg.nav_hud_guide_source,
+            mmap_overlay_mode: cfg.mmap_overlay_mode,
+            capture_visible: cfg.nav_hud_capture_visible,
+            radar_enabled: cfg.radar_enabled,
+            radar_zoom: cfg.radar_zoom,
+            radar_opacity: (cfg.radar_opacity.clamp(0.2, 1.0) * 100.0).round() as i32,
+            uipi_mismatch,
+            autostart_enabled: autostart.enabled,
+            autostart_supported: autostart.supported,
+            app_update_label,
+            app_update_available,
+            lan_running: lan_info.is_running,
+            lan_url,
+            lan_pin: lan_info.pin,
+            lan_clients: lan_info.client_count,
+            comm_skip_marked: self.wm_comm_skip_marked.load(Ordering::Acquire),
+            audio_enabled: cfg.audio_enabled,
+            audio_volume: cfg.audio_volume,
+            cue_success: cfg.audio_cues.pin_mark,
+            cue_info: cfg.audio_cues.map_sync,
+            cue_warning: cfg.audio_cues.alerts,
+            cue_arrive: cfg.audio_cues.nav,
+            hotkeys,
+            active_route_title,
+            route_section_idx,
+            route_section_count,
+            route_section_color,
+            route_section_done,
+            route_section_total,
+            route_done,
+            route_total,
+            route_sections,
+            route_active_stops,
+            route_overview_badges,
+            route_teleport_leg,
+            route_export_status: wr_snap.route_export_status,
+            route_auto_pass_farm: cfg.route_auto_pass_farm,
+            route_auto_detour_nearby: cfg.route_auto_detour_nearby,
+            saved_routes,
+            saved_route_rows,
+            comm_packs: wr_snap.comm_packs,
+            comm_total_count: wr_snap.comm_total_count,
+            comm_has_more: wr_snap.comm_has_more,
+            comm_loading: wr_snap.comm_loading,
+            comm_error: wr_snap.comm_error,
+            comm_search_hint: wr_snap.comm_search_hint,
+            comm_preview_loading: wr_snap.comm_preview_loading,
+            comm_preview: wr_snap.comm_preview,
+            comm_preview_error: wr_snap.comm_preview_error,
+            comm_download_title: wr_snap.comm_download_title,
+            comm_download_done: wr_snap.comm_download_done,
+            comm_download_total: wr_snap.comm_download_total,
+            comm_download_error: wr_snap.comm_download_error,
+            last_diag_folder,
+        }
+    }
+
+    fn switch_world_map_to_active_route_map(self: &Arc<Self>) {
+        let route_mid = {
+            let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            nav.active_route_doc().map(|(doc, _)| doc.map_id)
+        };
+        if let Some(mid) = route_mid
+            && LocalCatalogManager::is_allowed_map_id(mid)
+            && self.wm_selected_map_id.load(Ordering::Acquire) != mid
+        {
+            self.wm_selected_map_id.store(mid, Ordering::Release);
+            *self
+                .wm_selected_pin_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.ensure_world_map_catalog_async(mid);
+            let lang = get_language();
+            self.label_catalog.prefetch_map_locale(mid, Some(&lang));
+            let (pwx, pwy) = self.player_world_xy_for_map(mid);
+            self.prefetch_viewport_tiles_async(mid, pwx, pwy);
+        }
+    }
+
+    fn resolve_world_map_nav_pin(&self, map_id: i32, pin_id: &str) -> Option<NavPin> {
+        if let Some(p) = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_pin(pin_id)
+            .cloned()
+        {
+            return Some(p);
+        }
+        if let Some((rmid, ref rpins)) = *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner())
+            && rmid == map_id
+            && let Some(rp) = rpins.iter().find(|p| p.id == pin_id)
+        {
+            return Some(NavPin {
+                id: rp.id.clone(),
+                map_id,
+                lat: rp.lat,
+                lng: rp.lng,
+                name: if rp.category.is_empty() {
+                    format!("#{}", rp.id)
+                } else {
+                    rp.category.clone()
+                },
+                label_id: Some(i64::from(rp.label_id)),
+                floor_id: rp.floor_id.clone(),
+                is_underground: rp.is_underground,
+                category: rp.category.clone(),
+                ..Default::default()
+            });
+        }
+        if let Some(rp) = self
+            .foreign_pins_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .find_pin(map_id, pin_id)
+        {
+            return Some(NavPin {
+                id: rp.id.clone(),
+                map_id,
+                lat: rp.lat,
+                lng: rp.lng,
+                name: if rp.category.is_empty() {
+                    format!("#{}", rp.id)
+                } else {
+                    rp.category.clone()
+                },
+                label_id: Some(i64::from(rp.label_id)),
+                floor_id: rp.floor_id,
+                is_underground: rp.is_underground,
+                category: rp.category,
+                icon_url: rp.icon_url,
+                ..Default::default()
+            });
+        }
+        let loaded_idx = self.local_catalog.get_loaded_index(map_id)?;
+        let loaded_tree = self.local_catalog.get_loaded_tree(map_id);
+        let cp = pin_id.parse::<u64>().ok().and_then(|id| loaded_idx.get_by_id(id))?;
+        let cat = loaded_tree
+            .as_ref()
+            .and_then(|t| t.lookup_name(cp.label_id))
+            .unwrap_or("")
+            .to_owned();
+        Some(NavPin {
+            id: pin_id.to_owned(),
+            map_id,
+            lat: f64::from(cp.lat),
+            lng: f64::from(cp.lng),
+            name: if cat.is_empty() {
+                format!("#{pin_id}")
+            } else {
+                cat.clone()
+            },
+            label_id: Some(i64::from(cp.label_id)),
+            floor_id: (cp.floor_id != 0).then(|| cp.floor_id.to_string()),
+            is_underground: cp.is_underground(),
+            category: cat,
+            ..Default::default()
+        })
+    }
+
+    fn dispatch_heavy_wm_action(
+        self: &Arc<Self>,
+        action: gh_hud::world_map::WorldMapAction,
+    ) {
+        if cfg!(test) || gh_win32::virtual_desktop::active().is_some() {
+            self.handle_world_map_action_inner(action);
+            return;
+        }
+        let queued_epoch = self.wm_open_epoch.load(Ordering::Acquire);
+        let tx = {
+            let mut g = self.wm_action_tx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref existing) = *g {
+                existing.clone()
+            } else {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(
+                    u64,
+                    gh_hud::world_map::WorldMapAction,
+                )>(128);
+                let weak = Arc::downgrade(self);
+                if let Ok(handle) = std::thread::Builder::new()
+                    .name("gh-wm-action".to_owned())
+                    .spawn(move || {
+                        gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
+                        while let Ok((epoch, act)) = rx.recv() {
+                            let Some(st) = weak.upgrade() else {
+                                break;
+                            };
+                            if st.wm_open_epoch.load(Ordering::Acquire) != epoch
+                                && matches!(
+                                    act,
+                                    gh_hud::world_map::WorldMapAction::SelectMap(_)
+                                        | gh_hud::world_map::WorldMapAction::SelectArea(_)
+                                        | gh_hud::world_map::WorldMapAction::SelectPin { .. }
+                                        | gh_hud::world_map::WorldMapAction::ClearSelection
+                                        | gh_hud::world_map::WorldMapAction::FetchCommunityCatalog { .. }
+                                        | gh_hud::world_map::WorldMapAction::PreviewCommunityPack { .. }
+                                        | gh_hud::world_map::WorldMapAction::CloseCommunityPreview
+                                        | gh_hud::world_map::WorldMapAction::DownloadCommunityPack { .. }
+                                )
+                            {
+                                continue;
+                            }
+                            st.handle_world_map_action_inner(act);
+                        }
+                    })
+                {
+                    *self
+                        .wm_action_handle
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                }
+                *g = Some(tx.clone());
+                tx
+            }
+        };
+        if tx.try_send((queued_epoch, action)).is_err() {
+            self.audio.play_cue(AudioCue::Alerts, "warning", false);
+        }
+    }
+
+    /// Closes the `gh-wm-action` queue and waits up to `timeout` for in-flight actions (such as
+    /// pending pin marks or filter edits) to finish before flushing journals on shutdown.
+    pub fn drain_wm_action_worker_bounded(&self, timeout: std::time::Duration) {
+        let tx_opt = self
+            .wm_action_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(tx_opt);
+        let handle_opt = self
+            .wm_action_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(handle) = handle_opt else {
+            return;
+        };
+        let deadline = Instant::now() + timeout;
+        while !handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        }
+    }
+
+    fn broadcast_audio_updated(&self, cfg: &AppConfig) {
+        self.server.broadcast(
+            json!({
+                "type": "AUDIO_UPDATED",
+                "audio_enabled": cfg.audio_enabled,
+                "audio_volume": cfg.audio_volume,
+                "audio_cues": cfg.audio_cues.to_json_value(),
+            }),
+            false,
+            false,
+        );
+    }
+
+    fn broadcast_hotkey_results(&self, res: &Value) {
+        let Some(res_obj) = res
+            .get("results")
+            .and_then(Value::as_object)
+            .or_else(|| res.as_object())
+        else {
+            return;
+        };
+        for (act, entry) in res_obj {
+            if entry.is_object() && entry.get("ok").and_then(Value::as_bool) == Some(true) {
+                self.server.broadcast(
+                    json!({
+                        "type": "HOTKEY_UPDATED",
+                        "action": act,
+                        "hotkey": entry.get("hotkey").and_then(Value::as_str).unwrap_or(""),
+                        "display_name": entry.get("display_name").and_then(Value::as_str).unwrap_or(""),
+                    }),
+                    false,
+                    false,
+                );
+            }
+        }
+    }
+
+    pub fn handle_world_map_action(
+        self: &Arc<Self>,
+        action: gh_hud::world_map::WorldMapAction,
+    ) {
+        use gh_hud::world_map::WorldMapAction;
+        // Keep only lock-free / sub-millisecond UI actions synchronous on `wm_wnd_proc`.
+        // Every other action (settings saves, hook reloads, sync resets, route/filter ops,
+        // snapshot rebuilds) runs FIFO on `gh-wm-action` so the Win32 UI thread can never hang
+        // or report "Not Responding" (tests & virtual desktop still execute synchronously).
+        if !matches!(
+            action,
+            WorldMapAction::Closed
+                | WorldMapAction::PreviewAudioVolume(_)
+                | WorldMapAction::SetRecordingHotkey(_)
+        ) {
+            self.dispatch_heavy_wm_action(action);
+            return;
+        }
+        self.handle_world_map_action_inner(action);
+    }
+
+    fn handle_world_map_action_inner(
+        self: &Arc<Self>,
+        action: gh_hud::world_map::WorldMapAction,
+    ) {
+        use gh_hud::world_map::WorldMapAction;
+        let ui_lang = get_language();
+        match action {
+            WorldMapAction::SelectMap(mid) => {
+                if LocalCatalogManager::is_allowed_map_id(mid) {
+                    self.wm_selected_map_id.store(mid, Ordering::Release);
+                    if mid != 2 {
+                        self.wm_selected_area_id.store(0, Ordering::Release);
+                    }
+                    *self
+                        .wm_selected_pin_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    self.ensure_world_map_catalog_async(mid);
+                    let lang = get_language();
+                    self.label_catalog.prefetch_map_locale(mid, Some(&lang));
+                    let (pwx, pwy) = self.player_world_xy_for_map(mid);
+                    self.prefetch_viewport_tiles_async(mid, pwx, pwy);
+                }
+            }
+            WorldMapAction::SelectArea(aid) => {
+                let eff_aid = aid.max(0);
+                self.wm_selected_map_id.store(2, Ordering::Release);
+                self.wm_selected_area_id.store(eff_aid, Ordering::Release);
+                *self
+                    .wm_selected_pin_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                self.ensure_world_map_catalog_async(2);
+                let lang = get_language();
+                self.label_catalog.prefetch_map_locale(2, Some(&lang));
+                let center_opt = if eff_aid > 0 {
+                    let db = self.maps_db();
+                    db.map(2).and_then(|m2| {
+                        let mut sx = 0.0f64;
+                        let mut sy = 0.0f64;
+                        let mut cnt = 0usize;
+                        for wp in m2.waypoints.iter().filter(|w| w.area_id == eff_aid) {
+                            if wp.x_pos.is_finite() && wp.y_pos.is_finite() {
+                                sx += wp.x_pos;
+                                sy += wp.y_pos;
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 {
+                            Some((sx / cnt as f64, sy / cnt as f64))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some((cx, cy)) = center_opt {
+                    self.prefetch_viewport_tiles_async(2, Some(cx), Some(cy));
+                } else {
+                    let (pwx, pwy) = self.player_world_xy_for_map(2);
+                    self.prefetch_viewport_tiles_async(2, pwx, pwy);
+                }
+            }
+            WorldMapAction::ToggleWaypoints => {
+                let prev = self.wm_show_waypoints.load(Ordering::Acquire);
+                self.wm_show_waypoints.store(!prev, Ordering::Release);
+            }
+            WorldMapAction::SelectPin { map_id, pin_id } => {
+                if !LocalCatalogManager::is_allowed_map_id(map_id) || validate_pin_id(&pin_id).is_err() {
+                    return;
+                }
+                *self
+                    .wm_selected_pin_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(pin_id.clone());
+                if let Some(np) = self.resolve_world_map_nav_pin(map_id, &pin_id) {
+                    self.ensure_guide_for_display(&np, &np, None);
+                    self.prefetch_upcoming_guides(&np.id);
+                } else if self.guide_fetcher.get_cached(&pin_id, Some(&ui_lang)).is_none()
+                    && PinGuideFetcher::is_fetchable_id(&pin_id)
+                {
+                    let st = Arc::clone(self);
+                    let _ = self.guide_fetcher.request(
+                        &pin_id,
+                        map_id,
+                        move |_guide| {
+                            st.refresh_world_map_if_open();
+                        },
+                        Some(&ui_lang),
+                    );
+                }
+            }
+            WorldMapAction::ClearSelection => {
+                *self
+                    .wm_selected_pin_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            WorldMapAction::TogglePinMark { map_id, pin_id } => {
+                if !LocalCatalogManager::is_allowed_map_id(map_id) || validate_pin_id(&pin_id).is_err() {
+                    return;
+                }
+                let pin_mode = self.pin_source_mode();
+                let is_browser_live = pin_mode == "browser_live";
+                let nav_pin_opt = self.resolve_world_map_nav_pin(map_id, &pin_id);
+                let is_wp_or_tp = nav_pin_opt.as_ref().is_some_and(|np| {
+                    matches!(np.stop_kind.as_deref(), Some("waypoint" | "teleport"))
+                });
+                let currently_marked = {
+                    let mut j = self.sync_journal.lock().unwrap_or_else(|e| e.into_inner());
+                    let acct = j.account_for_pin_id(&pin_id);
+                    let pend = j.pending_pin_overrides(&acct, map_id);
+                    if let Some(&ov) = pend.get(&pin_id) {
+                        ov
+                    } else if j.has_baseline_for(&acct, map_id) {
+                        j.is_effectively_marked_for(&acct, map_id, &pin_id)
+                    } else {
+                        let in_journal = j.is_effectively_marked_for(&acct, map_id, &pin_id);
+                        drop(j);
+                        let radar_marked = self
+                            .radar_pins
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .filter(|(rmid, _)| *rmid == map_id)
+                            .and_then(|(_, list)| list.iter().find(|p| p.id == pin_id))
+                            .map(|p| p.marked);
+                        let cache_marked = self
+                            .foreign_pins_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .find_pin(map_id, &pin_id)
+                            .map(|p| p.marked);
+                        in_journal
+                            || radar_marked.unwrap_or(false)
+                            || cache_marked.unwrap_or(false)
+                            || (is_browser_live
+                                && self
+                                    .nav_controller
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .collected_ids
+                                    .contains(&pin_id))
+                    }
+                };
+                let op = if currently_marked {
+                    PinOpAction::Unmark
+                } else {
+                    PinOpAction::Mark
+                };
+                let action_str = if op == PinOpAction::Mark {
+                    "mark"
+                } else {
+                    "unmark"
+                };
+                let (lock_changed, new_target_opt) = {
+                    let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+                    let had_lock = nav.locked_target_pin().is_some();
+                    if op == PinOpAction::Mark {
+                        nav.mark_collected(Some(&pin_id));
+                        // World Map clicks can mark pins >250 m away from player position.
+                        if !nav.collected_ids.contains(&pin_id) {
+                            nav.collected_ids.insert(pin_id.clone());
+                        }
+                    } else {
+                        nav.rollback_collected(&pin_id);
+                        nav.collected_ids.remove(&pin_id);
+                    }
+                    let nt = nav.current_target().cloned();
+                    (had_lock != nav.locked_target_pin().is_some(), nt)
+                };
+                if !is_wp_or_tp {
+                    let web_sent = is_browser_live
+                        && nav_pin_opt
+                            .as_ref()
+                            .is_some_and(|np| self.broadcast_nav_mark(np, action_str));
+                    if web_sent {
+                        self.mirror_live_pin_mark(map_id, &pin_id, op == PinOpAction::Mark);
+                    } else if pin_mode != "browser_disconnected" {
+                        self.record_local_journal_op(map_id, &pin_id, op);
+                    }
+                }
+                if lock_changed {
+                    self.broadcast_target_lock_state();
+                }
+                let section_pushed = self.maybe_notify_route_section_completion();
+                if !section_pushed {
+                    self.persist_active_route_state();
+                    if !self.sync_active_route_progress_update() {
+                        self.push_lan_snapshot(true);
+                        self.broadcast_active_target_state(false);
+                    }
+                }
+                if let Some(nt) = new_target_opt {
+                    self.ensure_guide_for_display(&nt, &nt, None);
+                }
+                self.audio.play(if op == PinOpAction::Mark { "success" } else { "info" }, false);
+            }
+            WorldMapAction::TogglePinLock { map_id, pin_id } => {
+                if !LocalCatalogManager::is_allowed_map_id(map_id) || validate_pin_id(&pin_id).is_err() {
+                    return;
+                }
+                let already_locked = self
+                    .nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .locked_target_pin()
+                    .is_some_and(|p| p.id == pin_id);
+                let mut changed = false;
+                if already_locked {
+                    self.nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_target_lock();
+                    self.nav_flash("hud.flash.unlocked", HudPalette::Info, 2.0, &[]);
+                    changed = true;
+                } else if let Some(np) = self.resolve_world_map_nav_pin(map_id, &pin_id) {
+                    let disp = self.resolve_pin_display_name(&np, &ui_lang);
+                    self.nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_target_pin(np.clone());
+                    self.ensure_guide_for_display(&np, &np, None);
+                    self.nav_flash(
+                        "hud.flash.locked",
+                        HudPalette::Info,
+                        2.4,
+                        &[("name", &disp)],
+                    );
+                    changed = true;
+                }
+                if changed {
+                    self.broadcast_target_lock_state();
+                    self.broadcast_active_target_state(false);
+                    self.push_lan_snapshot(true);
+                }
+            }
+            WorldMapAction::NextPinSuggestion { map_id: _, pin_id } => {
+                if validate_pin_id(&pin_id).is_err() {
+                    return;
+                }
+                let lang = self.config.read().unwrap_or_else(|e| e.into_inner()).language.clone();
+                let st = Arc::clone(self);
+                let _ = self.guide_fetcher.next_community_suggestion(
+                    &pin_id,
+                    move |_guide| {
+                        st.refresh_world_map_if_open();
+                    },
+                    Some(&lang),
+                );
+            }
+            WorldMapAction::OpenGuideVideo(url) => {
+                if let Some(safe_url) = safe_verified_guide_video_url(&url) {
+                    crate::app_main::open_shell_target(&safe_url);
+                }
+                return;
+            }
+            WorldMapAction::ToggleLabel { map_id, label_id } => {
+                if LocalCatalogManager::is_allowed_map_id(map_id) && label_id > 0 {
+                    let is_live = self.pin_source_mode() == "browser_live";
+                    let leaving_foreign = if is_live {
+                        !is_official_web_provider(&self.server.active_provider())
+                            && !self.is_live_web_filter_overridden(map_id)
+                    } else {
+                        self.resolve_offline_foreign_provider(map_id).is_some()
+                    };
+                    let base = if leaving_foreign {
+                        Some(std::collections::BTreeSet::new())
+                    } else {
+                        self.active_hoyolab_live_filters(map_id)
+                    };
+                    let updated = {
+                        let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut cur = base.unwrap_or_else(|| f.effective_active_labels(map_id));
+                        let removed = cur.remove(&label_id);
+                        if !removed {
+                            cur.insert(label_id);
+                        } else {
+                            let fk_key = format!("id:{label_id}");
+                            let mut fk = f.focus_keys(map_id);
+                            if fk.remove(&fk_key) {
+                                f.set_focus_keys(map_id, fk.clone());
+                                self.nav_controller
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .set_focus_keys(fk);
+                            }
+                        }
+                        let _ = f.set_active_labels(map_id, cur.clone());
+                        let _ = f.save_atomic(&self.paths.local_filters_path());
+                        cur
+                    };
+                    if is_live {
+                        self.set_live_web_filter_override(map_id, updated);
+                    } else {
+                        self.local_filters_edited_offline
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(map_id);
+                    }
+                    self.local_pin_feed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .filter_gen += 1;
+                    let (lat, lng, cur_mid) = {
+                        let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+                        gs.last_pos
+                            .as_ref()
+                            .map(|p| {
+                                (
+                                    p.get("world_y").and_then(Value::as_f64).unwrap_or(0.0),
+                                    p.get("world_x").and_then(Value::as_f64).unwrap_or(0.0),
+                                    p.get("map_id").and_then(Value::as_i64).unwrap_or(2) as i32,
+                                )
+                            })
+                            .unwrap_or((0.0, 0.0, 2))
+                    };
+                    if cur_mid == map_id && (lat != 0.0 || lng != 0.0) {
+                        self.refresh_local_pins_if_needed(map_id, lat, lng);
+                    }
+                }
+            }
+            WorldMapAction::ClearFilters { map_id } => {
+                if LocalCatalogManager::is_allowed_map_id(map_id) {
+                    let is_live = self.pin_source_mode() == "browser_live";
+                    let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = f.set_active_labels(map_id, std::collections::BTreeSet::new());
+                    f.set_focus_keys(map_id, std::collections::BTreeSet::new());
+                    let _ = f.save_atomic(&self.paths.local_filters_path());
+                    drop(f);
+                    self.nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_focus_keys(Vec::<String>::new());
+                    if is_live {
+                        self.set_live_web_filter_override(map_id, std::collections::BTreeSet::new());
+                    } else {
+                        self.local_filters_edited_offline
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(map_id);
+                    }
+                    self.local_pin_feed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .filter_gen += 1;
+                }
+            }
+            WorldMapAction::SyncFiltersFromWeb { map_id } => {
+                if LocalCatalogManager::is_allowed_map_id(map_id) {
+                    self.local_filters_edited_offline
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&map_id);
+                    let (web_labels_opt, web_area_opt) = {
+                        let mut guard = self
+                            .live_web_filters
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(ref mut st) = *guard {
+                            st.local_override_by_map.remove(&map_id);
+                            st.updated_at = Instant::now();
+                            if is_official_web_provider(&st.provider) {
+                                (
+                                    st.filters_by_map.get(&map_id).cloned(),
+                                    (map_id == 2).then_some(st.active_area_id).flatten(),
+                                )
+                            } else {
+                                (None, None)
+                            }
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    if let Some(web_labels) = web_labels_opt {
+                        let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = f.set_web_synced_labels(map_id, web_labels);
+                        let _ = f.save_atomic(&self.paths.local_filters_path());
+                    } else {
+                        let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                        if f.explicitly_cleared_maps.remove(&map_id) {
+                            let _ = f.save_atomic(&self.paths.local_filters_path());
+                        }
+                    }
+                    if let Some(aid) = web_area_opt
+                        && map_id == 2
+                    {
+                        self.wm_selected_area_id.store(aid, Ordering::Release);
+                    }
+                    self.local_pin_feed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .filter_gen += 1;
+                    let (lat, lng, cur_mid) = {
+                        let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+                        gs.last_pos
+                            .as_ref()
+                            .map(|p| {
+                                (
+                                    p.get("world_y").and_then(Value::as_f64).unwrap_or(0.0),
+                                    p.get("world_x").and_then(Value::as_f64).unwrap_or(0.0),
+                                    p.get("map_id").and_then(Value::as_i64).unwrap_or(2) as i32,
+                                )
+                            })
+                            .unwrap_or((0.0, 0.0, 2))
+                    };
+                    if cur_mid == map_id && (lat != 0.0 || lng != 0.0) {
+                        self.refresh_local_pins_if_needed(map_id, lat, lng);
+                    }
+                    self.refresh_world_map_if_open();
+                }
+            }
+            WorldMapAction::ToggleShowMarked => {
+                let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                f.show_marked_on_radar = !f.show_marked_on_radar;
+                let _ = f.save_atomic(&self.paths.local_filters_path());
+                drop(f);
+                self.local_pin_feed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .filter_gen += 1;
+            }
+            WorldMapAction::SavePreset { map_id, name } => {
+                let live_override = self.active_hoyolab_live_filters(map_id);
+                let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                let labels = live_override.unwrap_or_else(|| f.effective_active_labels(map_id));
+                f.presets.push(gh_core::local_pins::FilterPreset {
+                    name,
+                    map_id,
+                    label_ids: labels,
+                });
+                f.sanitize();
+                let _ = f.save_atomic(&self.paths.local_filters_path());
+            }
+            WorldMapAction::ApplyPreset { map_id, name } => {
+                let is_live = self.pin_source_mode() == "browser_live";
+                let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(p) = f
+                    .presets
+                    .iter()
+                    .find(|p| p.map_id == map_id && p.name == name)
+                    .cloned()
+                {
+                    let preset_labels = p.label_ids.clone();
+                    let _ = f.set_active_labels(map_id, p.label_ids);
+                    let _ = f.save_atomic(&self.paths.local_filters_path());
+                    drop(f);
+                    if is_live {
+                        self.set_live_web_filter_override(map_id, preset_labels);
+                    } else {
+                        self.local_filters_edited_offline
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(map_id);
+                    }
+                    self.local_pin_feed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .filter_gen += 1;
+                }
+            }
+            WorldMapAction::DeletePreset { map_id, name } => {
+                let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                let before = f.presets.len();
+                f.presets.retain(|p| !(p.map_id == map_id && p.name == name));
+                if f.presets.len() != before {
+                    let _ = f.save_atomic(&self.paths.local_filters_path());
+                }
+            }
+            WorldMapAction::DownloadCatalog { map_id } => {
+                self.ensure_world_map_catalog_async(map_id);
+            }
+            WorldMapAction::SetLanguage(lang) => {
+                let _ = self.set_language(&lang);
+            }
+            WorldMapAction::SetEngineActive(on) => {
+                self.set_engine_active(on);
+                self.server.broadcast(
+                    json!({"type": "ENGINE_STATE_UPDATED", "engine_active": on}),
+                    false,
+                    false,
+                );
+            }
+            WorldMapAction::QuitApp => {
+                self.close_world_map();
+                let _ = self.stop_tx.send(true);
+                return;
+            }
+            WorldMapAction::OpenWebMap => {
+                let url = match self.server.active_provider().as_str() {
+                    "miyoushe" => {
+                        "https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2"
+                    }
+                    "kongying" => "https://v3.yuanshen.site/",
+                    "appsample" => "https://genshin-impact-map.appsample.com/",
+                    _ => "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2",
+                };
+                crate::app_main::open_shell_target(url);
+            }
+            WorldMapAction::SwitchToGame => {
+                if !gh_win32::runtime::is_desktop_sandbox_env()
+                    && gh_win32::virtual_desktop::active().is_none()
+                {
+                    if let Some(game_hwnd) = WindowFinder::find_game_window_any_state(&WINDOW_TITLES)
+                    {
+                        let _ = WindowFinder::focus_window(game_hwnd);
+                    } else {
+                        self.audio.play("warning", false);
+                    }
+                }
+                return;
+            }
+            WorldMapAction::ToggleNoBrowserFallback => {
+                let (cfg, _, _) = self.mutate_and_save_config(|c| {
+                    c.no_browser_fallback_enabled = !c.no_browser_fallback_enabled;
+                });
+                if cfg.no_browser_fallback_enabled {
+                    let (lat, lng, cur_mid) = {
+                        let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+                        gs.last_pos
+                            .as_ref()
+                            .map(|p| {
+                                (
+                                    p.get("world_y").and_then(Value::as_f64).unwrap_or(0.0),
+                                    p.get("world_x").and_then(Value::as_f64).unwrap_or(0.0),
+                                    p.get("map_id").and_then(Value::as_i64).unwrap_or(2) as i32,
+                                )
+                            })
+                            .unwrap_or((0.0, 0.0, 2))
+                    };
+                    self.local_pin_feed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .filter_gen += 1;
+                    if lat != 0.0 || lng != 0.0 {
+                        self.refresh_local_pins_if_needed(cur_mid, lat, lng);
+                    }
+                } else if self.pin_source_mode() == "browser_disconnected" {
+                    self.nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_pins(Vec::new(), true, None);
+                }
+            }
+            WorldMapAction::ToggleAutoSync => {
+                let (cfg, _, _) = self.mutate_and_save_config(|c| {
+                    c.auto_sync_m = !c.auto_sync_m;
+                });
+                if !cfg.auto_sync_m {
+                    self.state_machine
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reset();
+                }
+                self.server.broadcast(
+                    json!({
+                        "type": "AUTO_SYNC_UPDATED",
+                        "enabled": cfg.auto_sync_m,
+                        "auto_sync_m": cfg.auto_sync_m,
+                    }),
+                    false,
+                    false,
+                );
+            }
+            WorldMapAction::ToggleMinimap360 => {
+                let (cfg, _, _) = self.mutate_and_save_config(|c| {
+                    c.minimap_tracking = !c.minimap_tracking;
+                });
+                if !cfg.minimap_tracking {
+                    self.stop_guide_video(true, true);
+                    self.pause_minimap_tracker("disabled");
+                    self.nav_hud.hide();
+                    self.hide_radar();
+                }
+                self.server.broadcast(
+                    json!({
+                        "type": "MINIMAP_TRACKING_UPDATED",
+                        "enabled": cfg.minimap_tracking,
+                        "minimap_tracking": cfg.minimap_tracking,
+                    }),
+                    false,
+                    false,
+                );
+            }
+            WorldMapAction::ToggleMiniHud => {
+                let next = !self.config.read().unwrap_or_else(|e| e.into_inner()).nav_hud_enabled;
+                if let Ok(res) = self.set_nav_hud(&json!({ "enabled": next })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+                self.refresh_tray_state();
+            }
+            WorldMapAction::CycleHudPosition => {
+                let cur = self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .nav_hud_position
+                    .clone();
+                let modes = gh_hud::POSITION_MODES;
+                let idx = modes.iter().position(|m| *m == cur.as_str()).unwrap_or(0);
+                let next = modes[(idx + 1) % modes.len()];
+                if let Ok(res) = self.set_nav_hud(&json!({ "position": next })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+            }
+            WorldMapAction::EditHudLayout => {
+                if let Ok(res) = self.set_nav_hud(&json!({ "edit_mode": "toggle" })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+            }
+            WorldMapAction::ToggleGuideCard => {
+                let next = !self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .nav_hud_guide_video_enabled;
+                if let Ok(res) = self.set_nav_hud(&json!({ "guide_video_enabled": next })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+                if next {
+                    self.on_guide_video_switched_on();
+                } else {
+                    self.stop_guide_video(true, true);
+                }
+            }
+            WorldMapAction::CycleGuideZoom => {
+                let cur = self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .nav_hud_guide_zoom_mode
+                    .clone();
+                let next = match cur.as_str() {
+                    "cycle" => "compact",
+                    "compact" => "large",
+                    _ => "cycle",
+                };
+                if let Ok(res) = self.set_nav_hud(&json!({ "guide_zoom_mode": next })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+            }
+            WorldMapAction::SetGuideSource(src) => {
+                let norm = src.trim().to_ascii_lowercase();
+                if !VALID_GUIDE_SOURCES.contains(&norm.as_str()) {
+                    return;
+                }
+                if let Ok(res) = self.set_nav_hud(&json!({ "guide_source": norm })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+                if self.nav_hud.is_guide_open() {
+                    let cur_pin = self
+                        .nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_target()
+                        .cloned();
+                    self.ensure_guide(cur_pin.as_ref());
+                }
+                if let Some(sel_id) = self
+                    .wm_selected_pin_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    let sel_mid = self.wm_selected_map_id.load(Ordering::Acquire);
+                    if let Some(np) = self.resolve_world_map_nav_pin(sel_mid, &sel_id) {
+                        self.ensure_guide_for_display(&np, &np, None);
+                    }
+                }
+                self.refresh_world_map_if_open();
+            }
+            WorldMapAction::CycleMmapMode => {
+                let cur = self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mmap_overlay_mode
+                    .clone();
+                let next = match cur.as_str() {
+                    "full" => "minimal",
+                    "minimal" => "off",
+                    _ => "full",
+                };
+                if let Ok(res) = self.set_nav_hud(&json!({ "mmap_overlay_mode": next })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+            }
+            WorldMapAction::ToggleCaptureVisible => {
+                let next = !self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .nav_hud_capture_visible;
+                if let Ok(res) = self.set_nav_hud(&json!({ "capture_visible": next })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+            }
+            WorldMapAction::ToggleLiveRadar => {
+                self.handle_radar_toggle_hotkey();
+                self.refresh_tray_state();
+            }
+            WorldMapAction::RadarZoomStep(delta) => {
+                let cur = self.config.read().unwrap_or_else(|e| e.into_inner()).radar_zoom;
+                let next = (cur + f64::from(delta) * 0.2).clamp(-2.5, 1.5);
+                if let Ok(res) = self.set_radar(&json!({ "radar_zoom": next })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("RADAR_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+            }
+            WorldMapAction::RadarOpacityStep(delta) => {
+                let cur = self.config.read().unwrap_or_else(|e| e.into_inner()).radar_opacity;
+                let next = (cur + f64::from(delta) * 0.05).clamp(0.2, 1.0);
+                if let Ok(res) = self.set_radar(&json!({ "radar_opacity": next })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("RADAR_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+            }
+            WorldMapAction::LaunchBorderless => {
+                let _ = crate::callbacks::AppServerCallbacks::new(Arc::clone(self))
+                    .on_launch_borderless(&json!({}));
+                return;
+            }
+            WorldMapAction::CheckAppUpdate => {
+                let phase = self.updater.phase();
+                if matches!(
+                    phase,
+                    crate::updater::UpdatePhase::Idle
+                        | crate::updater::UpdatePhase::UpToDate
+                        | crate::updater::UpdatePhase::Error
+                ) {
+                    self.world_map.push_toast(
+                        t_lang("ui.wm.toast.update_checking", Some(&ui_lang), &[]),
+                        [0x38, 0xBD, 0xF8, 0xFF],
+                    );
+                }
+                self.handle_update_action_click();
+            }
+            WorldMapAction::ToggleAutostart => {
+                let cur = self.autostart_status();
+                if !cur.supported {
+                    self.world_map.push_toast(
+                        t_lang("ui.wm.toast.autostart_unsupported", Some(&ui_lang), &[]),
+                        [0x38, 0xBD, 0xF8, 0xFF],
+                    );
+                } else {
+                    match self.set_autostart(!cur.enabled) {
+                        Ok(st) if st.supported => {
+                            let key = if st.enabled {
+                                "ui.wm.toast.autostart_on"
+                            } else {
+                                "ui.wm.toast.autostart_off"
+                            };
+                            self.world_map.push_toast(
+                                t_lang(key, Some(&ui_lang), &[]),
+                                [0x4D, 0xE2, 0x8F, 0xFF],
+                            );
+                        }
+                        Ok(_) => {
+                            self.world_map.push_toast(
+                                t_lang("ui.wm.toast.autostart_unsupported", Some(&ui_lang), &[]),
+                                [0x38, 0xBD, 0xF8, 0xFF],
+                            );
+                        }
+                        Err(e) => {
+                            self.world_map
+                                .push_toast(e.to_string(), [0xF5, 0x9E, 0x0B, 0xFF]);
+                        }
+                    }
+                }
+            }
+            WorldMapAction::SyncMapData => {
+                self.world_map
+                    .push_toast(t_lang("ui.wm.toast.map_syncing", Some(&ui_lang), &[]), [0x38, 0xBD, 0xF8, 0xFF]);
+                let _ = self.handle_app_update_command(&json!({ "action": "sync_map_data" }));
+            }
+            WorldMapAction::ToggleLanCompanion => {
+                let _ = crate::callbacks::AppServerCallbacks::new(Arc::clone(self))
+                    .on_lan_companion(&json!({ "action": "toggle" }));
+            }
+            WorldMapAction::ResetLayout => {
+                if let Ok(res) = self.set_nav_hud(&json!({ "position": "under_minimap", "custom_pos": Value::Null })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+                if let Ok(res) = self.set_radar(&json!({
+                    "radar_rect": Value::Null,
+                    "radar_zoom": gh_core::config::DEFAULT_RADAR_ZOOM,
+                    "radar_opacity": gh_core::config::DEFAULT_RADAR_OPACITY,
+                })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("RADAR_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+                self.world_map
+                    .push_toast(t_lang("ui.wm.toast.layout_reset", Some(&ui_lang), &[]), [0x4D, 0xE2, 0x8F, 0xFF]);
+            }
+            WorldMapAction::ToggleAudioMaster => {
+                let (cfg, _, _) = self.mutate_and_save_config(|c| {
+                    c.audio_enabled = !c.audio_enabled;
+                });
+                self.audio.set_enabled(cfg.audio_enabled);
+                self.audio.set_volume(cfg.audio_volume);
+                self.broadcast_audio_updated(&cfg);
+            }
+            WorldMapAction::PreviewAudioVolume(vol) => {
+                let clamped = vol.clamp(0, 100);
+                {
+                    let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+                    cfg.audio_volume = clamped;
+                }
+                self.audio.set_volume(clamped);
+                if self.world_map.is_open() {
+                    let patched = {
+                        let mut wr = self.wm_routes.lock().unwrap_or_else(|e| e.into_inner());
+                        wr.last_snapshot.as_mut().map(|snap| {
+                            snap.audio_volume = clamped;
+                            snap.snapshot_rev =
+                                self.wm_snapshot_rev.fetch_add(1, Ordering::AcqRel) + 1;
+                            snap.clone()
+                        })
+                    };
+                    if let Some(snap) = patched {
+                        self.world_map.update_snapshot(snap);
+                    } else {
+                        self.refresh_world_map_if_open();
+                    }
+                }
+                return;
+            }
+            WorldMapAction::SetAudioVolume(vol) => {
+                let clamped = vol.clamp(0, 100);
+                let (cfg, _, _) = self.mutate_and_save_config(|c| {
+                    c.audio_volume = clamped;
+                });
+                self.audio.set_volume(clamped);
+                self.broadcast_audio_updated(&cfg);
+            }
+            WorldMapAction::TestSound => {
+                self.audio.play("success", true);
+            }
+            WorldMapAction::ToggleAudioCue(cue) => {
+                let (cfg, _, _) = self.mutate_and_save_config(|c| match cue {
+                    "success" => c.audio_cues.pin_mark = !c.audio_cues.pin_mark,
+                    "info" => c.audio_cues.map_sync = !c.audio_cues.map_sync,
+                    "warning" => c.audio_cues.alerts = !c.audio_cues.alerts,
+                    "arrive" => c.audio_cues.nav = !c.audio_cues.nav,
+                    _ => {}
+                });
+                self.audio.set_cues(cfg.audio_cues);
+                self.broadcast_audio_updated(&cfg);
+            }
+            WorldMapAction::SetRecordingHotkey(active) => {
+                self.hotkey_mgr.set_recording_bypass(active);
+                return;
+            }
+            WorldMapAction::SetHotkey { action, binding } => {
+                if let Ok(res) = self.set_hotkeys(&json!({ "action": action, "hotkey": binding })) {
+                    self.broadcast_hotkey_results(&res);
+                }
+            }
+            WorldMapAction::ResetHotkeys => {
+                let defaults = AppConfig::default();
+                let mut obj = serde_json::Map::new();
+                for act in gh_net::sync_server::HOTKEY_ACTIONS {
+                    obj.insert(
+                        format!("hotkey_{act}"),
+                        Value::String(get_hotkey_field(&defaults, act)),
+                    );
+                }
+                if let Ok(res) = self.set_hotkeys(&Value::Object(obj)) {
+                    self.broadcast_hotkey_results(&res);
+                }
+            }
+            WorldMapAction::SaveActiveRoute => {
+                let doc_opt = {
+                    let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+                    nav.active_route_doc().map(|(d, _)| d.clone())
+                };
+                if let Some(doc) = doc_opt
+                    && save_route_to_library(&self.paths.routes_dir(), &doc).is_ok()
+                {
+                    let fname = doc.suggested_filename();
+                    {
+                        let mut rs = self.route_state.lock().unwrap_or_else(|e| e.into_inner());
+                        rs.active_library_filename = Some(fname.clone());
+                        rs.active_route_key = Some(fname);
+                    }
+                    self.invalidate_wm_disk_meta_cache();
+                    self.world_map
+                        .push_toast(t_lang("ui.wm.routes.save_ok", Some(&ui_lang), &[]), [0x4D, 0xE2, 0x8F, 0xFF]);
+                    self.audio.play_cue(AudioCue::PinMark, "success", false);
+                }
+            }
+            WorldMapAction::ToggleCommSkipMarked => {
+                let prev = self.wm_comm_skip_marked.load(Ordering::Acquire);
+                self.wm_comm_skip_marked.store(!prev, Ordering::Release);
+            }
+            WorldMapAction::RoutePrev => {
+                self.handle_route_prev_hotkey();
+            }
+            WorldMapAction::RouteNext => {
+                self.handle_route_next_hotkey();
+            }
+            WorldMapAction::RouteClear => {
+                self.handle_route_stop_hotkey();
+            }
+            WorldMapAction::ResetActiveRoute => {
+                let _ = self.handle_route_command(&json!({ "action": "reset" }));
+                self.invalidate_wm_disk_meta_cache();
+            }
+            WorldMapAction::ResetRouteSection(idx) => {
+                let _ = self.handle_route_command(&json!({
+                    "action": "reset_section",
+                    "section_index": idx,
+                }));
+                self.invalidate_wm_disk_meta_cache();
+            }
+            WorldMapAction::SelectRouteSection(idx) => {
+                let _ = self.handle_route_command(&json!({
+                    "action": "section",
+                    "section_index": idx,
+                }));
+            }
+            WorldMapAction::SetRouteSectionsEnabled(disabled) => {
+                let _ = self.handle_route_command(&json!({
+                    "action": "set_sections_enabled",
+                    "disabled_indices": disabled,
+                }));
+            }
+            WorldMapAction::ExportActiveRoute { only_enabled } => {
+                if let Ok(resp) = self.handle_route_command(&json!({
+                    "action": "export",
+                    "only_enabled": only_enabled,
+                })) {
+                    let fname = resp
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .unwrap_or("route.ghroute.json")
+                        .to_owned();
+                    let doc_val = resp.get("doc").cloned().unwrap_or(Value::Null);
+                    let st = Arc::clone(self);
+                    let hwnd_owner = self.world_map.hwnd_raw();
+                    let title = t_lang("ui.wm.routes.export_btn", Some(&get_language()), &[]);
+                    let _ = std::thread::Builder::new()
+                        .name("gh-wm-route-export".to_owned())
+                        .spawn(move || {
+                            gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
+                            let target_opt = gh_win32::file_dialog::save_route_json_dialog(
+                                &fname,
+                                &title,
+                                hwnd_owner,
+                            );
+                            let Some(out_path) = target_opt else {
+                                return;
+                            };
+                            match serde_json::to_vec_pretty(&doc_val)
+                                .map_err(|e| e.to_string())
+                                .and_then(|bytes| {
+                                    gh_core::atomic_io::write_bytes_atomic(&out_path, &bytes)
+                                        .map_err(|e| e.to_string())
+                                }) {
+                                Ok(()) => {
+                                    let shown = out_path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or(fname);
+                                    let msg = t_lang(
+                                        "ui.wm.routes.export_ok",
+                                        Some(&get_language()),
+                                        &[("file", &shown)],
+                                    );
+                                    st.wm_routes
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .route_export_status = Some(msg.clone());
+                                    st.world_map.push_toast(msg, [0x4D, 0xE2, 0x8F, 0xFF]);
+                                    st.audio.play_cue(AudioCue::PinMark, "success", false);
+                                }
+                                Err(err) => {
+                                    st.wm_routes
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .comm_download_error = Some(err);
+                                    st.audio.play_cue(AudioCue::Alerts, "warning", false);
+                                }
+                            }
+                            st.refresh_world_map_if_open();
+                        });
+                }
+            }
+            WorldMapAction::ImportRouteFiles => {
+                let st = Arc::clone(self);
+                let hwnd_owner = self.world_map.hwnd_raw();
+                let title = t_lang("ui.wm.routes.import_files_btn", Some(&get_language()), &[]);
+                let _ = std::thread::Builder::new()
+                    .name("gh-wm-route-import".to_owned())
+                    .spawn(move || {
+                        gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
+                        let Some(paths) =
+                            gh_win32::file_dialog::open_route_json_files_dialog(&title, hwnd_owner)
+                        else {
+                            return;
+                        };
+                        const MAX_CUMULATIVE_IMPORT_BYTES: usize = 64 * 1024 * 1024;
+                        let mut total_bytes = 0usize;
+                        let mut truncated = false;
+                        let mut items = Vec::new();
+                        for p in paths.into_iter().take(200) {
+                            let remaining = MAX_CUMULATIVE_IMPORT_BYTES.saturating_sub(total_bytes);
+                            if remaining == 0 {
+                                truncated = true;
+                                break;
+                            }
+                            let per_file_cap = remaining.min(16 * 1024 * 1024);
+                            if let Ok(bytes) =
+                                gh_core::atomic_io::read_bytes_no_follow_bounded(&p, per_file_cap)
+                            {
+                                total_bytes = total_bytes.saturating_add(bytes.len());
+                                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                                    items.push(val);
+                                }
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                        if items.is_empty() {
+                            let msg = t_lang("ui.wm.routes.import_empty", Some(&get_language()), &[]);
+                            st.wm_routes
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .comm_download_error = Some(msg);
+                            st.audio.play_cue(AudioCue::Alerts, "warning", false);
+                            st.refresh_world_map_if_open();
+                            return;
+                        }
+                        if truncated {
+                            let msg = t_lang("ui.wm.routes.import_limit", Some(&get_language()), &[]);
+                            st.wm_routes
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .comm_download_error = Some(msg);
+                        }
+                        match st.handle_route_command(&json!({
+                            "action": "import_multi",
+                            "items": items,
+                            "save": true,
+                            "activate": true,
+                        })) {
+                            Ok(_) => {
+                                st.invalidate_wm_disk_meta_cache();
+                                st.switch_world_map_to_active_route_map();
+                                st.wm_routes
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .comm_download_error = None;
+                                st.audio.play_cue(AudioCue::PinMark, "success", false);
+                            }
+                            Err(err) => {
+                                st.wm_routes
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .comm_download_error = Some(err.to_string());
+                                st.audio.play_cue(AudioCue::Alerts, "warning", false);
+                            }
+                        }
+                        st.refresh_world_map_if_open();
+                    });
+            }
+            WorldMapAction::ImportRouteShareUrl(url) => {
+                let trimmed = url.trim().to_owned();
+                if trimmed.is_empty() {
+                    return;
+                }
+                match parse_hoyolab_route_share_url(&trimmed) {
+                    Some((parsed_mid, share_id)) => {
+                        self.handle_world_map_action_inner(WorldMapAction::DownloadCommunityPack {
+                            source: "hoyolab".to_owned(),
+                            pack_id: share_id.clone(),
+                            map_id: (parsed_mid > 0).then_some(parsed_mid),
+                            title: format!("HoYoLAB {share_id}"),
+                            share_url: Some(trimmed),
+                            selected_paths: Vec::new(),
+                        });
+                    }
+                    None => {
+                        self.wm_routes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .comm_download_error = Some("Invalid HoYoLAB share URL".to_owned());
+                        self.audio.play_cue(AudioCue::Alerts, "warning", false);
+                    }
+                }
+            }
+            WorldMapAction::LoadSavedRoute(filename) => {
+                if !filename.trim().is_empty() {
+                    match self.handle_route_command(&json!({
+                        "action": "load_saved",
+                        "filename": filename,
+                    })) {
+                        Ok(_) => {
+                            self.switch_world_map_to_active_route_map();
+                        }
+                        Err(_) => {
+                            self.audio.play_cue(AudioCue::Alerts, "warning", false);
+                        }
+                    }
+                }
+            }
+            WorldMapAction::ResetSavedRoute(filename) => {
+                if !filename.trim().is_empty() {
+                    let _ = self.handle_route_command(&json!({
+                        "action": "reset_saved",
+                        "filename": filename,
+                    }));
+                    self.invalidate_wm_disk_meta_cache();
+                }
+            }
+            WorldMapAction::DeleteSavedRoute(filename) => {
+                if !filename.trim().is_empty() {
+                    let _ = self.handle_route_command(&json!({
+                        "action": "delete_saved",
+                        "filename": filename,
+                    }));
+                    self.invalidate_wm_disk_meta_cache();
+                }
+            }
+            WorldMapAction::OpenRoutesFolder => {
+                let _ = self.handle_route_command(&json!({ "action": "open_routes_dir" }));
+            }
+            WorldMapAction::RefreshSavedRoutes => {
+                self.invalidate_wm_disk_meta_cache();
+            }
+            WorldMapAction::ToggleRouteAutoPass => {
+                let next = !self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .route_auto_pass_farm;
+                let _ = self.handle_route_command(&json!({
+                    "action": "set_auto_pass",
+                    "enabled": next,
+                }));
+            }
+            WorldMapAction::ToggleRouteAutoDetour => {
+                let next = !self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .route_auto_detour_nearby;
+                let _ = self.handle_route_command(&json!({
+                    "action": "set_auto_detour",
+                    "enabled": next,
+                }));
+            }
+            WorldMapAction::BuildTspFromVisiblePins { map_id } => {
+                if LocalCatalogManager::is_allowed_map_id(map_id) {
+                    let snap = self.build_world_map_snapshot(map_id, None);
+                    let mut pin_inputs: Vec<RoutePinInput> = Vec::new();
+                    let mut first_cat = String::new();
+                    let mut multi_cat = false;
+                    for p in snap.pins.iter() {
+                        if p.marked || snap.excluded_ids.contains(&p.id) {
+                            continue;
+                        }
+                        if first_cat.is_empty() && !p.category.is_empty() {
+                            first_cat = p.category.clone();
+                        } else if !p.category.is_empty() && p.category != first_cat {
+                            multi_cat = true;
+                        }
+                        pin_inputs.push(RoutePinInput {
+                            id: p.id.clone(),
+                            lat: p.lat,
+                            lng: p.lng,
+                            name: if p.category.is_empty() {
+                                format!("#{}", p.id)
+                            } else {
+                                p.category.clone()
+                            },
+                            note: String::new(),
+                            label_id: p.label_id,
+                            floor_id: p.floor_id.clone(),
+                            floor_name: String::new(),
+                            is_underground: p.is_underground,
+                            img_url: String::new(),
+                            icon_url: String::new(),
+                            is_custom: false,
+                        });
+                        if pin_inputs.len() >= 250 {
+                            break;
+                        }
+                    }
+                    if pin_inputs.is_empty() {
+                        self.audio.play_cue(AudioCue::Alerts, "warning", false);
+                    } else {
+                        let title = if !first_cat.is_empty() && !multi_cat {
+                            format!("{} ({})", first_cat, pin_inputs.len())
+                        } else {
+                            format!("{} ({})", snap.current_map_name, pin_inputs.len())
+                        };
+                        match self.handle_route_command(&json!({
+                            "action": "build_from_pins",
+                            "title": title,
+                            "map_id": map_id,
+                            "provider": "hoyolab",
+                            "pins": pin_inputs,
+                            "optimize": true,
+                            "cluster_by_teleport": true,
+                            "max_stops_per_section": 18,
+                            "save": true,
+                            "activate": true,
+                        })) {
+                            Ok(_) => {
+                                self.invalidate_wm_disk_meta_cache();
+                                self.audio.play_cue(AudioCue::PinMark, "success", false);
+                            }
+                            Err(_) => {
+                                self.audio.play_cue(AudioCue::Alerts, "warning", false);
+                            }
+                        }
+                    }
+                }
+            }
+            WorldMapAction::FetchCommunityCatalog {
+                category,
+                map_id,
+                query,
+                offset,
+                refresh,
+            } => {
+                let seq = {
+                    let mut wr = self.wm_routes.lock().unwrap_or_else(|e| e.into_inner());
+                    wr.catalog_seq = wr.catalog_seq.wrapping_add(1);
+                    wr.comm_loading = true;
+                    wr.comm_error = None;
+                    if offset == 0 {
+                        wr.comm_packs.clear();
+                        wr.comm_total_count = 0;
+                        wr.comm_has_more = false;
+                        wr.comm_search_hint = None;
+                    }
+                    wr.catalog_seq
+                };
+                let st = Arc::clone(self);
+                let lang = get_language();
+                let _ = std::thread::Builder::new()
+                    .name("gh-wm-comm-cat".to_owned())
+                    .spawn(move || {
+                        gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
+                        let res = fetch_community_catalog(
+                            &st.paths.cache_dir,
+                            &CommunityCatalogRequest {
+                                source: String::new(),
+                                category,
+                                map_id,
+                                lang,
+                                query,
+                                refresh,
+                                offset,
+                                limit: 20,
+                            },
+                        );
+                        {
+                            let mut wr = st.wm_routes.lock().unwrap_or_else(|e| e.into_inner());
+                            if wr.catalog_seq != seq {
+                                return;
+                            }
+                            wr.comm_loading = false;
+                            match res {
+                                Ok(resp) => {
+                                    let rows: Vec<gh_hud::world_map::CommunityPackRow> = resp
+                                        .packs
+                                        .into_iter()
+                                        .map(|p| gh_hud::world_map::CommunityPackRow {
+                                            pack_id: p.pack_id,
+                                            source: p.source,
+                                            category: p.category,
+                                            title: p.title,
+                                            subtitle: p.subtitle,
+                                            map_id: p.map_id,
+                                            section_hint: p.section_hint,
+                                            share_url: p.share_url,
+                                            cached: p.cached,
+                                            has_branches: p.has_branches,
+                                        })
+                                        .collect();
+                                    if offset == 0 {
+                                        wr.comm_packs = rows;
+                                    } else {
+                                        for row in rows {
+                                            if !wr.comm_packs.iter().any(|x| {
+                                                x.source == row.source && x.pack_id == row.pack_id
+                                            }) {
+                                                wr.comm_packs.push(row);
+                                            }
+                                        }
+                                    }
+                                    wr.comm_total_count = resp.total_count;
+                                    wr.comm_has_more = resp.has_more;
+                                    wr.comm_search_hint = resp.search_hint;
+                                    if wr.comm_packs.is_empty() {
+                                        let errs: Vec<String> = [resp.hoyolab_error, resp.repo_error]
+                                            .into_iter()
+                                            .flatten()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .collect();
+                                        if !errs.is_empty() {
+                                            wr.comm_error = Some(errs.join(" · "));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    wr.comm_error = Some(err.to_string());
+                                }
+                            }
+                        }
+                        st.refresh_world_map_if_open();
+                    });
+            }
+            WorldMapAction::PreviewCommunityPack {
+                source,
+                pack_id,
+                map_id,
+            } => {
+                let seq = {
+                    let mut wr = self.wm_routes.lock().unwrap_or_else(|e| e.into_inner());
+                    wr.preview_seq = wr.preview_seq.wrapping_add(1);
+                    wr.comm_preview_loading = true;
+                    wr.comm_preview = None;
+        wr.cached_hotkeys = None;
+                    wr.comm_preview_error = None;
+                    wr.preview_seq
+                };
+                let st = Arc::clone(self);
+                let lang = get_language();
+                let _ = std::thread::Builder::new()
+                    .name("gh-wm-comm-prev".to_owned())
+                    .spawn(move || {
+                        gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
+                        let maps_db = st.maps_db();
+                        let res = preview_community_pack_with_db(
+                            &st.paths.cache_dir,
+                            &CommunityPreviewRequest {
+                                source,
+                                pack_id,
+                                map_id,
+                                lang,
+                                refresh: false,
+                            },
+                            Some(&maps_db),
+                        );
+                        {
+                            let mut wr = st.wm_routes.lock().unwrap_or_else(|e| e.into_inner());
+                            if wr.preview_seq != seq {
+                                return;
+                            }
+                            wr.comm_preview_loading = false;
+                            match res {
+                                Ok(prev) => {
+                                    wr.comm_preview =
+                                        Some(gh_hud::world_map::CommunityPreviewUiData {
+                                            pack_id: prev.pack_id,
+                                            source: prev.source,
+                                            title: prev.title,
+                                            map_id: prev.map_id,
+                                            branches: prev
+                                                .branches
+                                                .into_iter()
+                                                .map(|b| {
+                                                    gh_hud::world_map::CommunityPreviewBranchRow {
+                                                        label: b.label,
+                                                        segments: b
+                                                            .segments
+                                                            .into_iter()
+                                                            .map(|s| {
+                                                                gh_hud::world_map::CommunityPreviewSegRow {
+                                                                    rel_path: s.rel_path,
+                                                                    label: s.label,
+                                                                    spot_count_hint: s
+                                                                        .spot_count_hint,
+                                                                    default_selected: s
+                                                                        .default_selected,
+                                                                }
+                                                            })
+                                                            .collect(),
+                                                    }
+                                                })
+                                                .collect(),
+                                        });
+                                }
+                                Err(err) => {
+                                    wr.comm_preview_error = Some(err.to_string());
+                                }
+                            }
+                        }
+                        st.refresh_world_map_if_open();
+                    });
+            }
+            WorldMapAction::CloseCommunityPreview => {
+                let mut wr = self.wm_routes.lock().unwrap_or_else(|e| e.into_inner());
+                wr.preview_seq = wr.preview_seq.wrapping_add(1);
+                wr.comm_preview_loading = false;
+                wr.comm_preview = None;
+        wr.cached_hotkeys = None;
+                wr.comm_preview_error = None;
+            }
+            WorldMapAction::DownloadCommunityPack {
+                source,
+                pack_id,
+                map_id,
+                title,
+                share_url,
+                selected_paths,
+            } => {
+                {
+                    let mut wr = self.wm_routes.lock().unwrap_or_else(|e| e.into_inner());
+                    if wr.comm_download_title.is_some() {
+                        return;
+                    }
+                    wr.comm_download_title = Some(title.clone());
+                    wr.comm_download_done = 0;
+                    wr.comm_download_total = selected_paths.len().max(1);
+                    wr.comm_download_error = None;
+                }
+                let skip_marked = self.wm_comm_skip_marked.load(Ordering::Acquire);
+                let exclude_pin_ids: Vec<i64> = if source == "hoyolab" && skip_marked {
+                    let eff_mid = map_id.unwrap_or_else(|| {
+                        self.wm_selected_map_id.load(Ordering::Acquire).max(2)
+                    });
+                    let mut j = self.sync_journal.lock().unwrap_or_else(|e| e.into_inner());
+                    let acct = j.active_account().clone();
+                    j.effective_marked_arcs(&acct, eff_mid)
+                        .1
+                        .iter()
+                        .filter_map(|&id| i64::try_from(id).ok())
+                        .filter(|&id| id > 0)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let job_id = format!("wm_dl_{}", Self::current_epoch_ms());
+                let done_flag = Arc::new(AtomicBool::new(false));
+                let st_prog = Arc::clone(self);
+                let job_id_prog = job_id.clone();
+                let done_prog = Arc::clone(&done_flag);
+                let _ = std::thread::Builder::new()
+                    .name("gh-wm-comm-prog".to_owned())
+                    .spawn(move || {
+                        gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
+                        let mut last_pair = (usize::MAX, usize::MAX);
+                        while !done_prog.load(Ordering::Acquire) {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            if done_prog.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let reg = {
+                                let rs = st_prog
+                                    .route_state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                Arc::clone(&rs.download_progress)
+                            };
+                            let prog = reg
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&job_id_prog)
+                                .cloned();
+                            if let Some(p) = prog {
+                                let pair = (p.done, p.total.max(1));
+                                if pair != last_pair {
+                                    last_pair = pair;
+                                    {
+                                        let mut wr = st_prog
+                                            .wm_routes
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if wr.comm_download_title.is_some() {
+                                            wr.comm_download_done = pair.0;
+                                            wr.comm_download_total = pair.1;
+                                        }
+                                    }
+                                    st_prog.refresh_world_map_if_open();
+                                }
+                            }
+                        }
+                    });
+                let st = Arc::clone(self);
+                let lang = get_language();
+                let _ = std::thread::Builder::new()
+                    .name("gh-wm-comm-dl".to_owned())
+                    .spawn(move || {
+                        gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
+                        let res = st.handle_route_command(&json!({
+                            "action": "community_download",
+                            "source": source,
+                            "pack_id": pack_id,
+                            "map_id": map_id,
+                            "lang": lang,
+                            "title": title,
+                            "share_url": share_url,
+                            "selected_paths": selected_paths,
+                            "exclude_pin_ids": exclude_pin_ids,
+                            "job_id": job_id,
+                            "save": true,
+                            "activate": true,
+                        }));
+                        done_flag.store(true, Ordering::Release);
+                        let ok = res.is_ok();
+                        {
+                            let mut wr = st.wm_routes.lock().unwrap_or_else(|e| e.into_inner());
+                            wr.comm_download_title = None;
+                            wr.comm_download_done = 0;
+                            wr.comm_download_total = 0;
+                            match res {
+                                Ok(_) => {
+                                    wr.comm_download_error = None;
+                                    wr.comm_preview = None;
+        wr.cached_hotkeys = None;
+                                    wr.comm_preview_error = None;
+                                    for p in &mut wr.comm_packs {
+                                        if p.source == source && p.pack_id == pack_id {
+                                            p.cached = true;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    wr.comm_download_error = Some(err.to_string());
+                                }
+                            }
+                        }
+                        if ok {
+                            st.invalidate_wm_disk_meta_cache();
+                            st.switch_world_map_to_active_route_map();
+                            st.audio.play_cue(AudioCue::PinMark, "success", false);
+                        } else {
+                            st.audio.play_cue(AudioCue::Alerts, "warning", false);
+                        }
+                        st.refresh_world_map_if_open();
+                    });
+            }
+            WorldMapAction::ClearPendingSync => {
+                let encoded = {
+                    let mut j = self.sync_journal.lock().unwrap_or_else(|e| e.into_inner());
+                    j.clear_pending_ops();
+                    j.serialize_disk_bytes().ok()
+                };
+                if let Some(bytes) = encoded {
+                    let _ = self.persist_sync_journal_bytes_sync(bytes);
+                }
+                self.local_pin_feed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .journal_gen += 1;
+            }
+            WorldMapAction::UnlockTarget => {
+                self.handle_nav_unlock_hotkey();
+            }
+            WorldMapAction::ToggleFocusLabel { map_id, label_id } => {
+                if LocalCatalogManager::is_allowed_map_id(map_id) && label_id > 0 {
+                    let is_live = self.pin_source_mode() == "browser_live";
+                    let leaving_foreign = if is_live {
+                        !is_official_web_provider(&self.server.active_provider())
+                            && !self.is_live_web_filter_overridden(map_id)
+                    } else {
+                        self.resolve_offline_foreign_provider(map_id).is_some()
+                    };
+                    let key = format!("id:{label_id}");
+                    let (added, next_focus_set) = {
+                        let mut nav =
+                            self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut next: HashSet<String> = (*nav.focus_keys_arc()).clone();
+                        let did_add = if next.contains(&key) {
+                            next.remove(&key);
+                            false
+                        } else {
+                            next.insert(key);
+                            true
+                        };
+                        let _ = nav.set_focus_keys(next.clone());
+                        let bset: std::collections::BTreeSet<String> = next.into_iter().collect();
+                        (did_add, bset)
+                    };
+                    let live_base = if leaving_foreign {
+                        Some(std::collections::BTreeSet::new())
+                    } else {
+                        self.active_hoyolab_live_filters(map_id)
+                    };
+                    {
+                        let mut f = self
+                            .local_filters
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        f.set_focus_keys(map_id, next_focus_set);
+                        let mut dirty_filter = false;
+                        let mut updated_labels: Option<std::collections::BTreeSet<u32>> = None;
+                        if added {
+                            let mut cur = live_base
+                                .unwrap_or_else(|| f.effective_active_labels(map_id));
+                            if cur.insert(label_id) || leaving_foreign {
+                                let _ = f.set_active_labels(map_id, cur.clone());
+                                updated_labels = Some(cur);
+                                dirty_filter = true;
+                            }
+                        }
+                        let _ = f.save_atomic(&self.paths.local_filters_path());
+                        drop(f);
+                        if let Some(updated) = updated_labels {
+                            if is_live {
+                                self.set_live_web_filter_override(map_id, updated);
+                            } else {
+                                self.local_filters_edited_offline
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(map_id);
+                            }
+                        }
+                        if dirty_filter {
+                            self.local_pin_feed
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .filter_gen += 1;
+                            let (lat, lng, cur_mid) = {
+                                let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+                                gs.last_pos
+                                    .as_ref()
+                                    .map(|p| {
+                                        (
+                                            p.get("world_y").and_then(Value::as_f64).unwrap_or(0.0),
+                                            p.get("world_x").and_then(Value::as_f64).unwrap_or(0.0),
+                                            p.get("map_id").and_then(Value::as_i64).unwrap_or(2)
+                                                as i32,
+                                        )
+                                    })
+                                    .unwrap_or((0.0, 0.0, 2))
+                            };
+                            if cur_mid == map_id && (lat != 0.0 || lng != 0.0) {
+                                self.refresh_local_pins_if_needed(map_id, lat, lng);
+                            }
+                        }
+                    }
+                    self.broadcast_active_target_state(false);
+                    self.push_lan_snapshot(true);
+                }
+            }
+            WorldMapAction::ClearFocusKeys => {
+                let changed = self
+                    .nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_focus_keys(Vec::<String>::new());
+                let mid = self.wm_selected_map_id.load(Ordering::Acquire).max(2);
+                {
+                    let mut f = self
+                        .local_filters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    f.set_focus_keys(mid, std::collections::BTreeSet::new());
+                    let _ = f.save_atomic(&self.paths.local_filters_path());
+                }
+                if changed {
+                    self.broadcast_active_target_state(false);
+                    self.push_lan_snapshot(true);
+                }
+            }
+            WorldMapAction::SetManualLocation {
+                map_id,
+                lat,
+                lng,
+                is_underground,
+                floor_id,
+                lock_floor,
+            } => {
+                if LocalCatalogManager::is_allowed_map_id(map_id) {
+                    let gid = floor_id
+                        .and_then(|fid| self.maps_db().resolve_floor_group_id(map_id, fid));
+                    self.clear_floor_cycle();
+                    let _ = self.apply_manual_anchor(
+                        map_id,
+                        lng,
+                        lat,
+                        is_underground,
+                        gid,
+                        floor_id,
+                        None,
+                        lock_floor,
+                    );
+                }
+            }
+            WorldMapAction::UnlockManualFloor => {
+                let _ = self.clear_manual_floor_lock();
+            }
+            WorldMapAction::DiagCapture { note } => {
+                let res = self.diagnostics.capture_and_create_bundle_with_zip(
+                    None,
+                    None,
+                    "world_map",
+                    &note,
+                    true,
+                    None,
+                    "no_browser_ui",
+                    None,
+                    None,
+                    false,
+                );
+                let ok = matches!(
+                    res,
+                    Ok(ref b) if b.get("success").and_then(Value::as_bool) != Some(false)
+                );
+                self.invalidate_wm_disk_meta_cache();
+                if ok {
+                    self.world_map.push_toast(
+                        t_lang("ui.wm.toast.diag_done", Some(&ui_lang), &[]),
+                        [0x4D, 0xE2, 0x8F, 0xFF],
+                    );
+                } else {
+                    let err_txt = match res {
+                        Ok(ref b) => b
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        Err(ref e) => e.to_string(),
+                    };
+                    self.world_map.push_toast(
+                        t_lang("toast.diagnostic_failed", Some(&ui_lang), &[("error", &err_txt)]),
+                        [0xF0, 0x62, 0x62, 0xFF],
+                    );
+                    self.audio.play_cue(AudioCue::Alerts, "warning", false);
+                }
+            }
+            WorldMapAction::DiagSaveZip { note } => {
+                // If the user recently triggered `Alt+F12` in-game (lazy un-zipped folder <10 min),
+                // package THAT capture with their note instead of capturing a new desktop frame.
+                let recent_unzipped = self.last_diag_bundle_name().filter(|folder| {
+                    let dir = self.paths.diagnostics_dir.join(folder);
+                    let zip = self.paths.diagnostics_dir.join(format!("{folder}.zip"));
+                    !zip.is_file()
+                        && std::fs::metadata(&dir)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|mt| mt.elapsed().ok())
+                            .is_some_and(|age| age < std::time::Duration::from_secs(600))
+                });
+                let res = if let Some(ref folder) = recent_unzipped {
+                    self.diagnostics.save_user_note_ex(folder, &note, true)
+                } else {
+                    self.diagnostics.capture_and_create_bundle_with_zip(
+                        None,
+                        None,
+                        "world_map",
+                        &note,
+                        true,
+                        None,
+                        "no_browser_ui",
+                        None,
+                        None,
+                        true,
+                    )
+                };
+                let ok = matches!(
+                    res,
+                    Ok(ref b)
+                        if b.get("success").and_then(Value::as_bool) != Some(false)
+                            && b.get("ok").and_then(Value::as_bool) != Some(false)
+                );
+                if ok
+                    && let Ok(ref bundle) = res
+                    && !cfg!(test)
+                    && gh_win32::virtual_desktop::active().is_none()
+                {
+                    let folder = bundle
+                        .get("folder_name")
+                        .and_then(Value::as_str)
+                        .or(recent_unzipped.as_deref());
+                    let _ = self.diagnostics.open_diagnostics_folder(folder);
+                }
+                self.invalidate_wm_disk_meta_cache();
+                if ok {
+                    self.world_map.push_toast(
+                        t_lang("ui.wm.toast.diag_done", Some(&ui_lang), &[]),
+                        [0x4D, 0xE2, 0x8F, 0xFF],
+                    );
+                } else {
+                    let err_txt = match res {
+                        Ok(ref b) => b
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        Err(ref e) => e.to_string(),
+                    };
+                    self.world_map.push_toast(
+                        t_lang("toast.diagnostic_failed", Some(&ui_lang), &[("error", &err_txt)]),
+                        [0xF0, 0x62, 0x62, 0xFF],
+                    );
+                    self.audio.play_cue(AudioCue::Alerts, "warning", false);
+                }
+            }
+            WorldMapAction::DiagOpenFolder => {
+                let latest = self.last_diag_bundle_name();
+                let _ = self.diagnostics.open_diagnostics_folder(latest.as_deref());
+            }
+            WorldMapAction::Closed => {
+                self.close_world_map_and_return_to_game();
+                return;
+            }
+        }
+        let needs_meta = self
+            .wm_disk_meta_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(|(at, _, _, _)| at.elapsed() >= std::time::Duration::from_secs(5));
+        if needs_meta && !cfg!(test) && gh_win32::virtual_desktop::active().is_none() {
+            self.refresh_wm_disk_meta_async();
+        }
+        self.refresh_world_map_if_open();
     }
 
     /// Pre-warms overlapping underground floor PNGs asynchronously around `(world_x, world_y)`
@@ -8003,7 +15538,7 @@ fn make_test_state_full(
     let test_label_catalog = HoYoLABLabelCatalog::new_offline();
 
     Arc::new(AppState {
-        paths,
+        paths: paths.clone(),
         config_path,
         config,
         config_gen: AtomicU64::new(0),
@@ -8047,6 +15582,11 @@ fn make_test_state_full(
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),
         radar_pins_gen: AtomicU64::new(0),
+        foreign_pins_cache: Mutex::new(CachedWebPinsSnapshot::load_from_disk(
+            &paths.cache_dir.join(FOREIGN_PINS_CACHE_FILENAME),
+        )),
+        foreign_pins_cache_gen: AtomicU64::new(0),
+        foreign_pins_writer: Mutex::new(None),
         radar_overlay_cache: Mutex::new(None),
         radar_nearby_coverage: Mutex::new(None),
         radar_screen_offset: gh_hud::layered::OFFSCREEN_TEST_OFFSET,
@@ -8073,6 +15613,38 @@ fn make_test_state_full(
         guide_video_state: Mutex::new(GuideVideoRuntimeState::default()),
         kongying_video_index: Arc::new(KongyingVideoIndex::new()),
         label_catalog: test_label_catalog,
+        local_catalog: Arc::new(LocalCatalogManager::new(
+            paths.cache_dir.clone(),
+            true,
+        )),
+        local_filters: Mutex::new(LocalFilterState::load_or_default(&paths.local_filters_path())),
+        local_filters_edited_offline: Mutex::new(std::collections::BTreeSet::new()),
+        live_web_filters: Mutex::new(None),
+        sync_journal: Mutex::new(
+            SyncJournalStore::load_with_backup(&paths.sync_journal_path())
+                .map(|(s, _)| s)
+                .unwrap_or_else(|_| SyncJournalStore::new()),
+        ),
+        local_pin_feed: Mutex::new(LocalPinFeedCache::default()),
+        world_map: Arc::new(gh_hud::world_map::WorldMapHandle::new()),
+        wm_selected_map_id: std::sync::atomic::AtomicI32::new(2),
+        wm_selected_area_id: std::sync::atomic::AtomicI32::new(0),
+        wm_show_waypoints: AtomicBool::new(true),
+        wm_selected_pin_id: Mutex::new(None),
+        wm_disk_meta_cache: Mutex::new(None),
+        wm_disk_meta_refreshing: AtomicBool::new(false),
+        wm_pins_cache: Mutex::new(None),
+        wm_snapshot_rev: AtomicU64::new(0),
+        wm_refresh_pending: AtomicBool::new(false),
+        wm_comm_skip_marked: AtomicBool::new(true),
+        wm_open_epoch: AtomicU64::new(0),
+        wm_action_tx: Mutex::new(None),
+        wm_action_handle: Mutex::new(None),
+        autostart_cache: Mutex::new(None),
+        wm_last_manual_floor_locked: AtomicBool::new(false),
+        sync_journal_writer: Mutex::new(None),
+        restored_route_notice_pending: Mutex::new(None),
+        wm_routes: Mutex::new(WmRoutesRuntimeState::default()),
         live_assets: Arc::new(RwLock::new(LiveMapAssets {
             locator: None,
             maps_db,
@@ -8197,6 +15769,13 @@ pub(crate) struct RadarRouteOverlayData {
 /// - When an active `RouteDocument` matches `map_id`, emits section-colored `RadarRouteLeg`s
 ///   (identical edges & colors to M-Map), merges missing uncollected `Collectible` stops into
 ///   the pin list, and surfaces the active section's suggested `anchor_teleport` waypoint highlight.
+///
+/// Validates and canonicalizes a guide video URL before handing it to the OS shell.
+/// Rejects `javascript:`, `file://`, `http://`, credentials, custom ports, and untrusted hosts.
+pub(crate) fn safe_verified_guide_video_url(raw: &str) -> Option<String> {
+    gh_net::guide_video::parse_verified_video_url(raw).map(|v| v.canonical_url)
+}
+
 pub(crate) fn build_radar_route_overlay(
     nav: &mut NavigationController,
     map_id: i32,
@@ -9419,11 +16998,18 @@ mod tests {
 
     /// Hotkeys left out of the contract below, each with the reason. Keep this list short: every
     /// entry is a hotkey whose silence no test would notice.
-    const HOTKEY_FEEDBACK_EXEMPT: &[(&str, &str)] = &[(
-        "switch",
-        "moves focus between the real game and browser windows; the focus change is the feedback \
-         (toast only when no browser is found), and running it would move the tester's windows",
-    )];
+    const HOTKEY_FEEDBACK_EXEMPT: &[(&str, &str)] = &[
+        (
+            "switch",
+            "moves focus between the real game and browser windows; the focus change is the feedback \
+             (toast only when no browser is found), and running it would move the tester's windows",
+        ),
+        (
+            "world_map_toggle",
+            "opens/focuses/closes the top-level pure-Rust Native World Map window and transfers focus; \
+             covered directly by world_map_toggle_hotkey_opens_focuses_and_closes_cleanly and journey:no-browser-map",
+        ),
+    ];
 
     /// Every hotkey the app registers must answer in game, with or without a target pin. A
     /// hotkey that only talks to the web page leaves the player guessing whenever the page is
@@ -12088,8 +19674,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn guide_video_default_off_then_video_first_and_alt_n_steps_to_images_only() {
+    #[tokio::test]
+    async fn guide_video_default_off_then_video_first_and_alt_n_steps_to_images_only() {
         let root = std::env::temp_dir().join(format!(
             "gh_guide_video_test_{}_{}",
             std::process::id(),
@@ -12126,7 +19712,16 @@ mod tests {
         assert_eq!(res["nav_hud_guide_video_enabled"], json!(true));
         assert!(state.is_guide_video_enabled());
 
-        // Alt+H opens Video FIRST.
+        // No browser connected: Alt+H stays pure-Rust image guide only (never starts video).
+        state.handle_nav_guide_hotkey();
+        assert!(state.nav_hud.is_guide_open());
+        assert!(!state.nav_hud.is_guide_video_active());
+        state.handle_nav_guide_hotkey(); // zoom
+        state.handle_nav_guide_hotkey(); // close
+
+        // Connect a browser poll client -> Alt+H opens Video FIRST.
+        let port = state.server.start().await.unwrap();
+        let _ = http_get_json(port, "/poll?since=-1").await;
         state.handle_nav_guide_hotkey();
         assert!(state.nav_hud.is_guide_open());
         assert!(state.nav_hud.is_guide_video_active());
@@ -12197,6 +19792,7 @@ mod tests {
         assert!(!state.nav_hud.is_guide_video_active());
         assert_eq!(state.guide_video_state.lock().unwrap().active_session_id, 0);
 
+        state.server.stop().await;
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();
@@ -12451,6 +20047,2697 @@ mod tests {
             assert_eq!(conf.pin_id.as_deref(), Some("far_2"));
             assert!(conf.until.unwrap_or(0.0) > prev_until);
             assert!(conf.armed_at.is_some());
+        }
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_browser_local_pin_feed_mark_undo_and_diag_v3() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_no_browser_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = make_test_state(&root);
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+
+        let pts = json!({
+            "retcode": 0,
+            "data": {
+                "point_list": [{
+                    "id": 900101,
+                    "label_id": 5,
+                    "x_pos": -5075.0,
+                    "y_pos": -7185.0,
+                    "display_state": 1,
+                    "area_id": 2,
+                    "z_level": 0,
+                    "icon_sign": 0,
+                    "point_group": null
+                }]
+            }
+        });
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"),
+            serde_json::to_vec(&pts).unwrap(),
+        )
+        .unwrap();
+        let tree = json!({
+            "retcode": 0,
+            "data": {
+                "tree": [{
+                    "id": 1,
+                    "name": "Oculi",
+                    "icon": "",
+                    "children": [{
+                        "id": 5,
+                        "name": "Anemoculus",
+                        "icon": "",
+                        "children": []
+                    }]
+                }]
+            }
+        });
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_tree_map2_v1.json"),
+            serde_json::to_vec(&tree).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(state.pin_source_mode(), "no_browser_local");
+        let _ = state
+            .handle_local_sync_command(
+                "POST",
+                &json!({"action": "set_filters", "map_id": 2, "label_ids": [5]}),
+            )
+            .expect("set_filters");
+        let _ = state
+            .local_catalog
+            .load_or_build_from_disk(2)
+            .expect("load map 2");
+
+        state.refresh_local_pins_if_needed(2, -7185.0, -5075.0);
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            assert!(nav.get_pin("900101").is_some());
+            let _ = nav.select_target("900101");
+            assert_eq!(nav.current_target().map(|p| p.id.as_str()), Some("900101"));
+        }
+
+        // Alt+F marks locally and persists to sync_journal.json; Alt+T undoes cleanly without warning.
+        state.handle_nav_mark_hotkey();
+        assert!(state.paths.sync_journal_path().is_file());
+        assert!(
+            state
+                .sync_journal
+                .lock()
+                .unwrap()
+                .is_effectively_marked(2, "900101")
+        );
+        state.handle_nav_undo_hotkey();
+        assert!(
+            !state
+                .sync_journal
+                .lock()
+                .unwrap()
+                .is_effectively_marked(2, "900101")
+        );
+
+        let health = state.build_diag_env_health();
+        assert_eq!(health["local_pin_store"]["mode"], json!("no_browser_local"));
+        assert!(health["sync_journal"].is_object());
+        assert_eq!(health["native_ui_perf"]["window_open"], json!(false));
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn world_map_open_video_rejects_unsafe_urls() {
+        assert!(safe_verified_guide_video_url("javascript:alert(1)").is_none());
+        assert!(safe_verified_guide_video_url("file:///C:/Windows/System32/cmd.exe").is_none());
+        assert!(safe_verified_guide_video_url("http://youtu.be/AbCdEf01234").is_none());
+        assert!(safe_verified_guide_video_url("https://evil.example/watch?v=AbCdEf01234").is_none());
+        assert!(safe_verified_guide_video_url("cmd.exe /c calc").is_none());
+        let ok = safe_verified_guide_video_url("https://youtu.be/AbCdEf01234?t=12");
+        assert!(ok.is_some());
+    }
+
+    #[test]
+    fn ingest_snapshot_seeds_empty_hoyolab_filters_without_clobber_or_mismatch() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_ingest_seed_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = make_test_state(&root);
+        let acct_a = "hoyolab:0123456789abcdef";
+        let acct_b = "hoyolab:fedcba9876543210";
+
+        // Initial HoYoLAB snapshot seeds empty local_filters for map 2.
+        let r1 = state
+            .handle_local_sync_command(
+                "POST",
+                &json!({
+                    "action": "ingest_snapshot",
+                    "provider": "hoyolab",
+                    "account_hash": acct_a,
+                    "map_id": 2,
+                    "logged_in": true,
+                    "marked_ids": [],
+                    "active_label_ids": [5, 0, -3, "bad"]
+                }),
+            )
+            .expect("initial ingest");
+        assert_eq!(r1["account_mismatch"], json!(false));
+        assert_eq!(
+            state.local_filters.lock().unwrap().active_labels(2),
+            std::collections::BTreeSet::from([5])
+        );
+
+        // Subsequent non-empty or empty active_label_ids must NOT clobber existing filters.
+        let _ = state
+            .handle_local_sync_command(
+                "POST",
+                &json!({
+                    "action": "ingest_snapshot",
+                    "provider": "hoyolab",
+                    "account_hash": acct_a,
+                    "map_id": 2,
+                    "logged_in": true,
+                    "marked_ids": [],
+                    "active_label_ids": [17]
+                }),
+            )
+            .expect("second ingest");
+        let _ = state
+            .handle_local_sync_command(
+                "POST",
+                &json!({
+                    "action": "ingest_snapshot",
+                    "provider": "hoyolab",
+                    "account_hash": acct_a,
+                    "map_id": 2,
+                    "logged_in": true,
+                    "marked_ids": [],
+                    "active_label_ids": []
+                }),
+            )
+            .expect("empty ingest");
+        assert_eq!(
+            state.local_filters.lock().unwrap().active_labels(2),
+            std::collections::BTreeSet::from([5])
+        );
+
+        // Queue a pending op for acct_a, then send mismatch snapshot for map 9 (empty filters).
+        state.record_local_journal_op(2, "900101", PinOpAction::Mark);
+        let r_mismatch = state
+            .handle_local_sync_command(
+                "POST",
+                &json!({
+                    "action": "ingest_snapshot",
+                    "provider": "hoyolab",
+                    "account_hash": acct_b,
+                    "map_id": 9,
+                    "logged_in": true,
+                    "marked_ids": [],
+                    "active_label_ids": [23]
+                }),
+            )
+            .expect("mismatch ingest");
+        assert_eq!(r_mismatch["account_mismatch"], json!(true));
+        assert!(state.local_filters.lock().unwrap().active_labels(9).is_empty());
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn world_map_toggle_hotkey_opens_focuses_and_closes_cleanly() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_wm_toggle_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Arc::new(make_test_state(&root));
+        state.world_map.set_headless(true);
+
+        // 1. Closed -> open (foreground = true).
+        assert!(!state.world_map.is_open());
+        state.handle_world_map_toggle_hotkey();
+        assert!(state.world_map.is_open());
+        assert!(state.world_map.is_foreground());
+
+        // 2. Open in background -> bring to front (does NOT close).
+        state.world_map.set_virtual_foreground(false);
+        assert!(!state.world_map.is_foreground());
+        state.handle_world_map_toggle_hotkey();
+        assert!(state.world_map.is_open());
+        assert!(state.world_map.is_foreground());
+
+        // 3. Open and foreground -> close cleanly to 0 bytes.
+        state.handle_world_map_toggle_hotkey();
+        assert!(!state.world_map.is_open());
+        let perf = state.world_map.perf_snapshot();
+        assert_eq!(perf.surface_bytes, 0);
+        assert_eq!(perf.cache_bytes, 0);
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_map_m_anchor_and_manual_anchor_push_position_to_world_map_and_auto_switch_map() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_wm_anchor_sync_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Arc::new(make_test_state(&root));
+        state.world_map.set_headless(true);
+
+        state.open_world_map();
+        assert_eq!(state.world_map.ui_state_json()["viewed_map_id"], json!(2));
+
+        // M-Map auto-sync on map 7 must update camera AND auto-switch viewed_map_id to 7.
+        let res = LocateResult {
+            detected: true,
+            has_world_coords: true,
+            map_id: Some(7),
+            map_name: None,
+            area_id: None,
+            area_name: None,
+            world_x: Some(123.5),
+            world_y: Some(-45.25),
+            lat: Some(-45.25),
+            lng: Some(123.5),
+            pixel_x: 1280.0,
+            pixel_y: 720.0,
+            heading: 0.0,
+            scale: Some(1.0),
+            inliers_count: Some(6),
+            rmse: Some(1.0),
+            is_underground: false,
+            in_game_is_underground: None,
+            floor_idx: 0,
+            total_floors: 1,
+            active_floor_idx: 0,
+            surface_idx: 0,
+            floor_name: "G".to_owned(),
+            floor_short: "G".to_owned(),
+            hoyolab_floor_name: None,
+            group_id: None,
+            group_name: None,
+            floor_id: None,
+            has_layers: false,
+            zoom_ratio_t: None,
+            candidates: None,
+            inliers: None,
+            slider_res: None,
+            region_text: None,
+            target_map_id: None,
+            target_area_id: None,
+            slot_types: None,
+            reason: None,
+            debug_included: false,
+        };
+        state.apply_map_m_anchor_at(&res, 10.0);
+        let st_m = state.world_map.ui_state_json();
+        assert_eq!(st_m["viewed_map_id"], json!(7));
+        assert!((st_m["center_wx"].as_f64().unwrap() - 123.5).abs() < 0.01);
+        assert!((st_m["center_wy"].as_f64().unwrap() - -45.25).abs() < 0.01);
+
+        // Manual anchor on map 9 underground must push immediately (bypassing throttle).
+        state
+            .apply_manual_anchor(9, -310.0, 220.0, true, None, Some(102), Some("B1"), false)
+            .expect("manual anchor");
+        let st_man = state.world_map.ui_state_json();
+        assert_eq!(st_man["viewed_map_id"], json!(9));
+        assert!((st_man["center_wx"].as_f64().unwrap() - -310.0).abs() < 0.01);
+        assert!((st_man["center_wy"].as_f64().unwrap() - 220.0).abs() < 0.01);
+        assert_eq!(st_man["view_underground"], json!(true));
+
+        state.close_world_map();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn world_map_toggle_mark_and_lock_broadcast_live_when_browser_connected() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_wm_live_sync_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Arc::new(make_test_state(&root));
+        state.world_map.set_headless(true);
+
+        // Start SyncServer and poll once so pin_source_mode() == "browser_live".
+        let port = state.server.start().await.unwrap();
+        let _hb = http_get_json(port, "/poll?since=-1").await;
+        assert_eq!(state.pin_source_mode(), "browser_live");
+
+        // Populate live pin 777111 in radar_pins.
+        *state.radar_pins.lock().unwrap() = Some((
+            2,
+            Arc::new(vec![RadarPin {
+                id: "777111".to_owned(),
+                lat: -7185.0,
+                lng: -5075.0,
+                label_id: 5,
+                icon_url: None,
+                floor_id: None,
+                marked: false,
+                is_underground: false,
+                icon_sign: 0,
+                z_level: 0,
+                category: "Anemoculus".to_owned(),
+            }]),
+        ));
+        let mut cur_seq = state.server.latest_seq();
+
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::TogglePinLock {
+            map_id: 2,
+            pin_id: "777111".to_owned(),
+        });
+        assert_eq!(
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .locked_target_pin()
+                .map(|p| p.id.as_str()),
+            Some("777111")
+        );
+        let end_lock = state.server.latest_seq();
+        let mut saw_lock = false;
+        while cur_seq < end_lock {
+            let ev = http_get_json(port, &format!("/poll?since={cur_seq}")).await;
+            cur_seq = ev["_seq"].as_u64().unwrap_or(end_lock);
+            if ev.get("type").and_then(Value::as_str) == Some("TARGET_LOCK_UPDATED") {
+                saw_lock = true;
+            }
+        }
+        assert!(saw_lock, "expected TARGET_LOCK_UPDATED broadcast");
+
+        let mut mark_seq = state.server.latest_seq();
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::TogglePinMark {
+            map_id: 2,
+            pin_id: "777111".to_owned(),
+        });
+        let end_mark = state.server.latest_seq();
+        let mut saw_mark = false;
+        while mark_seq < end_mark {
+            let ev = http_get_json(port, &format!("/poll?since={mark_seq}")).await;
+            mark_seq = ev["_seq"].as_u64().unwrap_or(end_mark);
+            if ev.get("type").and_then(Value::as_str) == Some("NAV_MARK_PIN")
+                && ev.get("action").and_then(Value::as_str) == Some("mark")
+            {
+                saw_mark = true;
+            }
+        }
+        assert!(saw_mark, "expected NAV_MARK_PIN mark broadcast");
+        assert_eq!(
+            state.sync_journal.lock().unwrap().pending_ops_count(),
+            0,
+            "live browser mark must not queue duplicate offline pending op"
+        );
+
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alt_e_and_alt_f2_update_open_world_map_target_and_display_name() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("gh_app_wm_alt_e_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Arc::new(make_test_state(&root));
+        state.world_map.set_headless(true);
+        state.set_engine_active(true);
+
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            let pin = NavPin {
+                id: "555001".to_owned(),
+                map_id: 2,
+                lat: -7185.0,
+                lng: -5075.0,
+                name: "Anemoculus Test".to_owned(),
+                label_id: Some(5),
+                category: "Anemoculus".to_owned(),
+                ..Default::default()
+            };
+            nav.set_pins(vec![pin], true, None);
+            let _ = nav.compute_guidance(-7180.0, -5070.0, None, 2, None, false, "TRACKING", "G");
+        }
+        state.open_world_map();
+        state.handle_nav_next_hotkey();
+        let st_locked = state.world_map.ui_state_json();
+        assert_eq!(st_locked["target_id"], json!("555001"));
+        assert!(
+            st_locked["target_display_name"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "expected non-empty target_display_name: {st_locked}"
+        );
+        assert_eq!(
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .locked_target_pin()
+                .map(|p| p.id.as_str()),
+            Some("555001")
+        );
+
+        state.handle_nav_unlock_hotkey();
+        assert!(
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .locked_target_pin()
+                .is_none()
+        );
+
+        state.close_world_map();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_lan_pins_received_feeds_open_world_map_even_when_radar_off() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_wm_lan_mirror_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Arc::new(make_test_state(&root));
+        state.world_map.set_headless(true);
+        assert!(!state.radar_active.load(Ordering::Acquire));
+
+        state.open_world_map();
+        state.on_lan_pins_received(&json!({
+            "map_id": 2,
+            "names": ["Anemoculus"],
+            "pins": [
+                ["888222", -7185.0, -5075.0, 5, null, 0, 0, 0]
+            ]
+        }));
+        let cached = state.radar_pins.lock().unwrap().clone();
+        let (mid, list) = cached.expect("radar_pins populated while world map is open");
+        assert_eq!(mid, 2);
+        assert!(list.iter().any(|p| p.id == "888222"));
+
+        state.close_world_map();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn world_map_focus_star_manual_location_and_alt_q_fallback() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_wm_focus_manual_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Arc::new(make_test_state(&root));
+        state.world_map.set_headless(true);
+        state.set_engine_active(true);
+
+        state.open_world_map();
+        // Focus Star toggles "id:<label_id>" (matching nav_controller::pin_matches_focus_keys).
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleFocusLabel {
+            map_id: 2,
+            label_id: 5,
+        });
+        assert_eq!(
+            state.world_map.ui_state_json()["focused_label_ids"],
+            json!([5])
+        );
+        assert!(
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .focus_keys_arc()
+                .contains("id:5")
+        );
+        assert!(
+            state
+                .local_filters
+                .lock()
+                .unwrap()
+                .active_labels(2)
+                .contains(&5)
+        );
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ClearFocusKeys);
+        assert_eq!(
+            state.world_map.ui_state_json()["focused_label_ids"],
+            json!([])
+        );
+
+        // Manual location + unlock floor.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SetManualLocation {
+            map_id: 2,
+            lat: -7185.0,
+            lng: -5075.0,
+            is_underground: true,
+            floor_id: Some(101),
+            lock_floor: true,
+        });
+        let st_man = state.world_map.ui_state_json();
+        assert!((st_man["center_wx"].as_f64().unwrap() - -5075.0).abs() < 0.01);
+        assert!((st_man["center_wy"].as_f64().unwrap() - -7185.0).abs() < 0.01);
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::UnlockManualFloor);
+
+        // Alt+Q fallback toggles World Map when no browser is open and fallback is enabled.
+        state.close_world_map();
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.no_browser_fallback_enabled = false;
+        }
+        state.handle_switch_target("no_browser");
+        assert!(
+            !state.world_map.is_open(),
+            "expected Alt+Q fallback disabled to keep World Map closed"
+        );
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.no_browser_fallback_enabled = true;
+        }
+        state.handle_switch_target("no_browser");
+        assert!(
+            state.world_map.is_open(),
+            "expected Alt+Q fallback to open World Map when no browser tab exists"
+        );
+
+        // Preset save + delete + localized map names + default center.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SavePreset {
+            map_id: 2,
+            name: "Farm1".to_owned(),
+        });
+        let snap_after_save = state.build_world_map_snapshot(2, None);
+        assert!(snap_after_save.presets.iter().any(|p| p == "Farm1"));
+        assert!(snap_after_save.maps.iter().any(|m| m.map_id == 7 && m.label == "Enkanomiya"));
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::DeletePreset {
+            map_id: 2,
+            name: "Farm1".to_owned(),
+        });
+        let snap_after_del = state.build_world_map_snapshot(2, None);
+        assert!(!snap_after_del.presets.iter().any(|p| p == "Farm1"));
+
+        state.close_world_map();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn live_web_filter_sync_mirrors_active_hoyolab_and_isolates_multi_tab_and_providers() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_live_web_filter_sync_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = make_test_state(&root);
+        let cb = Arc::new(crate::callbacks::AppServerCallbacks::new(Arc::clone(&state)));
+        state.server.set_callbacks(Some(cb));
+        let port = state.server.start().await.expect("start sync server");
+        let post_map_tab = |path: &'static str, body: Value| async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let body_bytes = serde_json::to_vec(&body).expect("serialize test JSON");
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect test sync_server");
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-GH-Caller-Tier: map-tab\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            stream.write_all(req.as_bytes()).await.expect("write header");
+            stream.write_all(&body_bytes).await.expect("write body");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.expect("read response");
+            let sep = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP header separator");
+            serde_json::from_slice::<Value>(&raw[sep + 4..]).expect("JSON response body")
+        };
+
+        // Write a tiny local catalog for Map 2 (labels 5 & 17) and Map 9 (label 31) so sidebar
+        // selection & pin queries reflect synced filters directly.
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+        let write_cat = |mid: i32, labels: &[(u32, &str)], pts: &[(u64, u32, f32, f32)]| {
+            let tree = json!({
+                "retcode": 0,
+                "data": {
+                    "tree": [{
+                        "id": 1,
+                        "name": "Group",
+                        "children": labels.iter().map(|(id, n)| json!({"id": id, "name": n, "icon": ""})).collect::<Vec<_>>()
+                    }]
+                }
+            });
+            let list = json!({
+                "retcode": 0,
+                "data": {
+                    "point_list": pts.iter().map(|(id, lid, x, y)| json!({
+                        "id": id, "label_id": lid, "x_pos": x, "y_pos": y, "display_state": 1
+                    })).collect::<Vec<_>>()
+                }
+            });
+            std::fs::write(
+                state.paths.cache_dir.join(format!("crossmap_hoyo_tree_map{mid}_v1.json")),
+                tree.to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                state.paths.cache_dir.join(format!("crossmap_hoyo_pts_map{mid}_v1.json")),
+                list.to_string(),
+            )
+            .unwrap();
+            let _ = state.local_catalog.load_or_build_from_disk(mid);
+        };
+        write_cat(2, &[(5, "Anemoculus"), (17, "Common Chest")], &[(101, 5, -5000.0, -7000.0), (102, 17, -5010.0, -7010.0)]);
+        write_cat(9, &[(31, "Lumenstone")], &[(201, 31, 100.0, 200.0)]);
+
+        // Pre-seed local_filters on Map 2 with label 5 (simulating an older offline session).
+        {
+            let mut lf = state.local_filters.lock().unwrap();
+            lf.set_active_labels(2, std::collections::BTreeSet::from([5])).unwrap();
+        }
+
+        // 1. Active HoYoLAB Tab A pushes /lan_pins with label 17 enabled WHILE World Map & Radar are CLOSED.
+        let r_a = post_map_tab(
+            "/lan_pins",
+            json!({
+                "tab_id": "tab_hoyo_a",
+                "provider_id": "hoyolab",
+                "tab_visible": true,
+                "tab_focused": true,
+                "user_initiated": true,
+                "map_id": 2,
+                "active_label_ids": [17],
+                "categories": [{"id": 17, "name": "Common Chest", "count": 1}],
+                "pins": [["102", -7010.0, -5010.0, 17, null, 0, 0, 0, 0, 0, -1]]
+            }),
+        )
+        .await;
+        assert_eq!(r_a["ok"], json!(true));
+        // Radar is OFF & World Map was closed -> radar_pins stays None (0-overhead), yet live_web_filters captured [17]!
+        assert!(state.radar_pins.lock().unwrap().is_none());
+
+        // Snapshot for Map 2 MUST mirror Tab A's active filter [17], NOT stale local_filters [5]!
+        let snap2 = state.build_world_map_snapshot(2, None);
+        let selected2: Vec<u32> = snap2
+            .groups
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .filter(|it| it.selected)
+            .map(|it| it.label_id)
+            .collect();
+        assert_eq!(selected2, vec![17], "App Map must sync active HoYoLAB Web Map filters");
+        assert_eq!(snap2.pins.len(), 1);
+        assert_eq!(snap2.pins[0].id, "102");
+
+        // Map 9 (different map_id) must NOT inherit Map 2's live filters!
+        let snap9 = state.build_world_map_snapshot(9, None);
+        let selected9: Vec<u32> = snap9
+            .groups
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .filter(|it| it.selected)
+            .map(|it| it.label_id)
+            .collect();
+        assert!(selected9.is_empty(), "Map 2 live filters must never bleed into Map 9");
+
+        // 2. Background secondary HoYoLAB Tab B tries to push label 5 on Map 2 -> MUST BE REJECTED!
+        let r_b = post_map_tab(
+            "/lan_pins",
+            json!({
+                "tab_id": "tab_hoyo_b",
+                "provider_id": "hoyolab",
+                "tab_visible": false,
+                "tab_focused": false,
+                "user_initiated": false,
+                "map_id": 2,
+                "active_label_ids": [5],
+                "categories": [{"id": 5, "name": "Anemoculus", "count": 1}],
+                "pins": []
+            }),
+        )
+        .await;
+        assert_eq!(r_b["ignored_secondary_client"], json!(true));
+        assert_eq!(
+            state.active_hoyolab_live_filters(2),
+            Some(std::collections::BTreeSet::from([17])),
+            "background tab must never clobber active owner's filters"
+        );
+
+        // 3. User switches focus to Tab B on Map 9 -> ownership shifts, Tab A's Map 2 live filters clear!
+        let _ = post_map_tab(
+            "/tab_visibility",
+            json!({
+                "tab_id": "tab_hoyo_b",
+                "provider_id": "hoyolab",
+                "visible": true,
+                "focused": true,
+                "interacted": true
+            }),
+        )
+        .await;
+        assert!(
+            state.active_hoyolab_live_filters(2).is_none(),
+            "switching active tab must immediately clear previous tab's live filters"
+        );
+        let _ = post_map_tab(
+            "/lan_pins",
+            json!({
+                "tab_id": "tab_hoyo_b",
+                "provider_id": "hoyolab",
+                "tab_visible": true,
+                "tab_focused": true,
+                "user_initiated": true,
+                "map_id": 9,
+                "active_label_ids": [31],
+                "categories": [{"id": 31, "name": "Lumenstone", "count": 1}],
+                "pins": []
+            }),
+        )
+        .await;
+        assert_eq!(
+            state.active_hoyolab_live_filters(9),
+            Some(std::collections::BTreeSet::from([31]))
+        );
+
+        // 4. User switches to AppSample tab -> HoYoLAB live filters clear, foreign IDs never touch HoYoLAB local_filters!
+        let _ = post_map_tab(
+            "/lan_pins",
+            json!({
+                "tab_id": "tab_appsample",
+                "provider_id": "appsample",
+                "tab_visible": true,
+                "tab_focused": true,
+                "user_initiated": true,
+                "map_id": 2,
+                "categories": [{"id": 999, "name": "Foreign", "count": 1}],
+                "pins": [["as:1", -7005.0, -5005.0, 999, null, 0, 0, 0, 0, 0, -1]]
+            }),
+        )
+        .await;
+        assert!(state.active_hoyolab_live_filters(9).is_none());
+        assert_eq!(
+            state.local_filters.lock().unwrap().active_labels(2),
+            std::collections::BTreeSet::from([5]),
+            "AppSample provider must never pollute HoYoLAB local_filters"
+        );
+
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn world_map_route_library_actions_work_end_to_end() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_wm_routes_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = make_test_state(&root);
+
+        // Seed 2 catalog pins on Map 2 and enable label 5.
+        let pts = serde_json::json!({
+            "retcode": 0,
+            "data": {
+                "point_list": [
+                    { "id": 9101, "label_id": 5, "x_pos": -5075.0, "y_pos": -7185.0, "display_state": 1, "area_id": 2, "z_level": 0, "icon_sign": 0 },
+                    { "id": 9102, "label_id": 5, "x_pos": -5025.0, "y_pos": -7140.0, "display_state": 1, "area_id": 2, "z_level": 0, "icon_sign": 0 }
+                ]
+            }
+        });
+        let tree = serde_json::json!({
+            "retcode": 0,
+            "data": {
+                "tree": [{
+                    "id": 1, "name": "Oculi", "icon": "",
+                    "children": [{ "id": 5, "name": "Anemoculus", "icon": "", "children": [] }]
+                }]
+            }
+        });
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"),
+            serde_json::to_vec(&pts).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_tree_map2_v1.json"),
+            serde_json::to_vec(&tree).unwrap(),
+        )
+        .unwrap();
+        let _ = state.local_catalog.load_or_build_from_disk(2);
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel {
+            map_id: 2,
+            label_id: 5,
+        });
+
+        // 1. Build TSP route from visible pins -> saves to library and activates on nav_controller.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::BuildTspFromVisiblePins {
+            map_id: 2,
+        });
+        let snap1 = state.build_world_map_snapshot(2, None);
+        assert!(
+            snap1.active_route_title.is_some(),
+            "BuildTspFromVisiblePins must activate the built route"
+        );
+        assert_eq!(snap1.saved_route_rows.len(), 1);
+        assert!(snap1.saved_route_rows[0].is_active);
+        let fname = snap1.saved_route_rows[0].filename.clone();
+
+        // 2. Toggle Auto-Pass and Auto-Detour switches and verify persisted config + snapshot.
+        let orig_pass = snap1.route_auto_pass_farm;
+        let orig_detour = snap1.route_auto_detour_nearby;
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleRouteAutoPass);
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleRouteAutoDetour);
+        let snap2 = state.build_world_map_snapshot(2, None);
+        assert_eq!(snap2.route_auto_pass_farm, !orig_pass);
+        assert_eq!(snap2.route_auto_detour_nearby, !orig_detour);
+
+        // 3. Clear active route, switch viewed map to 7, then LoadSavedRoute -> restores route & switches back to map 2!
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::RouteClear);
+        assert!(state.build_world_map_snapshot(2, None).active_route_title.is_none());
+        state.wm_selected_map_id.store(7, Ordering::Release);
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::LoadSavedRoute(
+            fname.clone(),
+        ));
+        assert_eq!(
+            state.wm_selected_map_id.load(Ordering::Acquire),
+            2,
+            "LoadSavedRoute must load saved file via load_saved and switch World Map to route's map_id"
+        );
+        let snap3 = state.build_world_map_snapshot(2, None);
+        assert!(snap3.active_route_title.is_some());
+        assert!(snap3.saved_route_rows[0].is_active);
+
+        // 4. ResetActiveRoute + ResetSavedRoute + CloseCommunityPreview + DeleteSavedRoute.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ResetActiveRoute);
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ResetSavedRoute(
+            fname.clone(),
+        ));
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::CloseCommunityPreview);
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::DeleteSavedRoute(
+            fname.clone(),
+        ));
+        let snap4 = state.build_world_map_snapshot(2, None);
+        assert!(
+            snap4.saved_route_rows.is_empty(),
+            "DeleteSavedRoute must remove the file from disk and refresh saved_route_rows"
+        );
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn world_map_area_filter_live_parity_route_sections_and_teleport_snap_work() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_wm_parity_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = make_test_state(&root);
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+        // Seed 2 Mondstadt pins (area 1) + 2 Liyue pins (area 2) on Map 2.
+        let pts = serde_json::json!({
+            "retcode": 0,
+            "data": {
+                "point_list": [
+                    { "id": 1001, "label_id": 17, "x_pos": -4500.0, "y_pos": -6800.0, "display_state": 1, "area_id": 1, "z_level": 0, "icon_sign": 0 },
+                    { "id": 1002, "label_id": 17, "x_pos": -4450.0, "y_pos": -6750.0, "display_state": 1, "area_id": 1, "z_level": 0, "icon_sign": 0 },
+                    { "id": 2001, "label_id": 17, "x_pos": 1300.0, "y_pos": 1715.0, "display_state": 1, "area_id": 2, "z_level": 0, "icon_sign": 0 },
+                    { "id": 2002, "label_id": 17, "x_pos": 1320.0, "y_pos": 1730.0, "display_state": 1, "area_id": 2, "z_level": 0, "icon_sign": 0 }
+                ]
+            }
+        });
+        let tree = serde_json::json!({
+            "retcode": 0,
+            "data": {
+                "tree": [{
+                    "id": 1, "name": "Chests", "icon": "",
+                    "children": [{ "id": 17, "name": "Common Chest", "icon": "", "children": [] }]
+                }]
+            }
+        });
+        std::fs::write(state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"), serde_json::to_vec(&pts).unwrap()).unwrap();
+        std::fs::write(state.paths.cache_dir.join("crossmap_hoyo_tree_map2_v1.json"), serde_json::to_vec(&tree).unwrap()).unwrap();
+        let _ = state.local_catalog.load_or_build_from_disk(2);
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel { map_id: 2, label_id: 17 });
+
+        // SelectArea(2) filters pins strictly to Liyue (area_id == 2).
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SelectArea(2));
+        let snap_liyue = state.build_world_map_snapshot(2, None);
+        assert_eq!(snap_liyue.viewed_area_id, 2);
+        assert_eq!(snap_liyue.pins.len(), 2);
+        assert!(snap_liyue.pins.iter().all(|p| p.id == "2001" || p.id == "2002"));
+        assert_eq!(snap_liyue.groups[0].items[0].total_count, 2);
+
+        // SelectArea(0) restores All Teyvat (all 4 pins).
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SelectArea(0));
+        let snap_all = state.build_world_map_snapshot(2, None);
+        assert_eq!(snap_all.pins.len(), 4);
+
+        // ToggleWaypoints flips snapshot flag.
+        assert!(snap_all.show_waypoints);
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleWaypoints);
+        assert!(!state.build_world_map_snapshot(2, None).show_waypoints);
+
+        // Route sections populate numbered stops while preserving regular filtered pins!
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::BuildTspFromVisiblePins { map_id: 2 });
+        let snap_rt = state.build_world_map_snapshot(2, None);
+        assert!(snap_rt.active_route_title.is_some());
+        assert!(!snap_rt.route_sections.is_empty());
+        assert!(!snap_rt.route_active_stops.is_empty());
+        assert_eq!(snap_rt.route_active_stops[0].step, 1);
+        assert_eq!(snap_rt.pins.len(), 4, "active route must never hide regular filtered pins");
+
+        // Load a 2-section route so disabling one section keeps >= 1 enabled section.
+        state
+            .handle_route_command(&json!({
+                "action": "load",
+                "silent": true,
+                "document": {
+                    "format": "genshin-helper-route",
+                    "version": 1,
+                    "title": "Two-Section Test",
+                    "map_id": 2,
+                    "sections": [
+                        {
+                            "index": 0,
+                            "name": "S1",
+                            "stops": [{ "id": "t:s0:1", "kind": "collectible", "lat": 10.0, "lng": 20.0 }]
+                        },
+                        {
+                            "index": 1,
+                            "name": "S2",
+                            "stops": [{ "id": "t:s1:1", "kind": "collectible", "lat": 300.0, "lng": 400.0 }]
+                        }
+                    ]
+                }
+            }))
+            .unwrap();
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SetRouteSectionsEnabled(vec![1]));
+        let snap_dis = state.build_world_map_snapshot(2, None);
+        assert!(!snap_dis.route_sections[1].enabled && snap_dis.route_sections[0].enabled);
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SetRouteSectionsEnabled(vec![]));
+        assert!(state.build_world_map_snapshot(2, None).route_sections[1].enabled);
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SelectRouteSection(1));
+        assert_eq!(state.build_world_map_snapshot(2, None).route_section_idx, 1);
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ResetRouteSection(1));
+
+        // Verify Bug #8 teleport snap: open virtual World Map, pan away (follow_player=false),
+        // then push a forced teleport to Map 7 -> must auto-switch viewed_map_id and re-enable follow_player!
+        #[cfg(windows)]
+        {
+            state.world_map.set_headless(true);
+            state.open_world_map();
+            state.world_map.virtual_drag(640.0, 390.0, 760.0, 440.0);
+            assert_eq!(state.world_map.ui_state_json()["follow_player"], false);
+            state.push_world_map_player_ex(7, -100.0, 200.0, Some(45.0), Some(45.0), false, None, String::new(), true);
+            let after_tp = state.world_map.ui_state_json();
+            assert_eq!(after_tp["viewed_map_id"], 7, "teleport must auto-switch map even if user previously panned away");
+            assert_eq!(after_tp["follow_player"], true, "teleport must re-enable follow_player immediately");
+            state.close_world_map();
+        }
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn world_map_wave5_controls_audio_live_override_focus_submaps_and_journal_isolation() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_wm_wave5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = make_test_state(&root);
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+
+        // Seed minimal Map 2 catalog so warm-cache snapshot & focus pruning use real pins.
+        let pts = serde_json::json!({
+            "retcode": 0,
+            "data": {
+                "point_list": [
+                    { "id": 3001, "label_id": 17, "x_pos": 100.0, "y_pos": 200.0, "display_state": 1, "area_id": 2, "z_level": 0, "icon_sign": 0 },
+                    { "id": 3002, "label_id": 18, "x_pos": 120.0, "y_pos": 220.0, "display_state": 1, "area_id": 2, "z_level": 0, "icon_sign": 0 }
+                ]
+            }
+        });
+        let tree = serde_json::json!({
+            "retcode": 0,
+            "data": {
+                "tree": [{
+                    "id": 1, "name": "Chests", "icon": "",
+                    "children": [
+                        { "id": 17, "name": "Common Chest", "icon": "", "children": [] },
+                        { "id": 18, "name": "Exquisite Chest", "icon": "", "children": [] }
+                    ]
+                }]
+            }
+        });
+        std::fs::write(state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"), serde_json::to_vec(&pts).unwrap()).unwrap();
+        std::fs::write(state.paths.cache_dir.join("crossmap_hoyo_tree_map2_v1.json"), serde_json::to_vec(&tree).unwrap()).unwrap();
+        let _ = state.local_catalog.load_or_build_from_disk(2);
+
+        // 1. SetHotkey(alt+f4) reports error severity & non-empty conflict_hint; ResetHotkeys restores defaults.
+        {
+            let cfg = state.config.read().unwrap().clone();
+            for act in HOTKEY_ACTIONS {
+                let hk = get_hotkey_field(&cfg, act);
+                state
+                    .hotkey_mgr
+                    .register(act, &hk, Arc::new(|| {}), true, None);
+            }
+        }
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SetHotkey {
+            action: "nav_mark".to_owned(),
+            binding: "alt+f4".to_owned(),
+        });
+        #[cfg(windows)]
+        {
+            let snap_hk = state.build_world_map_snapshot(2, None);
+            let mark_row = snap_hk.hotkeys.iter().find(|r| r.action == "nav_mark").expect("nav_mark row");
+            assert_eq!(mark_row.severity, "error", "alt+f4 must report blocking error severity");
+            assert!(!mark_row.conflict_hint.is_empty(), "alt+f4 must include non-empty conflict_hint");
+        }
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ResetHotkeys);
+        assert_eq!(state.hotkey_mgr.get_hotkey_str("nav_mark"), "alt+f");
+
+        // 2. ResetLayout resets nav_hud position and radar zoom/opacity.
+        let _ = state.set_radar(&json!({ "radar_zoom": -1.2, "radar_opacity": 0.45 }));
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ResetLayout);
+        let cfg_after_reset = state.config.read().unwrap().clone();
+        assert!((cfg_after_reset.radar_zoom - gh_core::config::DEFAULT_RADAR_ZOOM).abs() < 1e-6);
+        assert!((cfg_after_reset.radar_opacity - gh_core::config::DEFAULT_RADAR_OPACITY).abs() < 1e-6);
+
+        // 3. ToggleAudioCue("success") toggles pin_mark; PreviewAudioVolume(42) writes ZERO bytes to disk.
+        let before_cue = state.config.read().unwrap().audio_cues.pin_mark;
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleAudioCue("success"));
+        assert_eq!(state.config.read().unwrap().audio_cues.pin_mark, !before_cue);
+        let cfg_bytes_before = std::fs::read(&state.config_path).unwrap();
+        let cfg_mtime_before = std::fs::metadata(&state.config_path).unwrap().modified().unwrap();
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::PreviewAudioVolume(42));
+        let cfg_bytes_after = std::fs::read(&state.config_path).unwrap();
+        let cfg_mtime_after = std::fs::metadata(&state.config_path).unwrap().modified().unwrap();
+        assert_eq!(cfg_bytes_before, cfg_bytes_after, "PreviewAudioVolume must not write config file");
+        assert_eq!(cfg_mtime_before, cfg_mtime_after, "PreviewAudioVolume must not touch config mtime");
+
+        // 4. focus_keys_by_map persists across maps and prunes when label is deselected.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel { map_id: 2, label_id: 17 });
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleFocusLabel { map_id: 2, label_id: 17 });
+        assert!(state.local_filters.lock().unwrap().focus_keys(2).contains("id:17"));
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SelectMap(7));
+        assert!(state.local_filters.lock().unwrap().focus_keys(2).contains("id:17"));
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SelectMap(2));
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel { map_id: 2, label_id: 17 });
+        assert!(!state.local_filters.lock().unwrap().focus_keys(2).contains("id:17"));
+
+        // 8 (run before /lan_pins so pin_source_mode() == "no_browser_local").
+        // handle_nav_mark_hotkey records a HoYoLAB collectible route stop into sync_journal.
+        state.engine_active.store(true, Ordering::Release);
+        let _ = state.mutate_and_save_config(|c| c.no_browser_fallback_enabled = true);
+        assert_eq!(state.pin_source_mode(), "no_browser_local");
+        {
+            let mut j = state.sync_journal.lock().unwrap();
+            let _ = j.ingest_web_snapshot(
+                AccountKey::offline_local(),
+                2,
+                std::collections::BTreeSet::new(),
+                true,
+                2000,
+            );
+        }
+        state
+            .handle_route_command(&json!({
+                "action": "load",
+                "silent": true,
+                "document": {
+                    "format": "genshin-helper-route",
+                    "version": 1,
+                    "title": "HoYoLAB Mark Test",
+                    "map_id": 2,
+                    "source": { "provider": "hoyolab" },
+                    "sections": [{
+                        "index": 0,
+                        "name": "S1",
+                        "stops": [{ "id": "3001", "kind": "collectible", "lat": 200.0, "lng": 100.0 }]
+                    }]
+                }
+            }))
+            .unwrap();
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            let g = nav.compute_guidance(200.0, 100.0, None, 2, None, false, "TRACKING", "");
+            assert_eq!(g.target.as_ref().map(|p| p.id.as_str()), Some("3001"));
+        }
+        state.handle_nav_mark_hotkey();
+        {
+            let mut j = state.sync_journal.lock().unwrap();
+            assert!(
+                j.is_effectively_marked(2, "3001"),
+                "handle_nav_mark_hotkey must record HoYoLAB collectible route stop in sync_journal"
+            );
+        }
+
+        // 5. browser_live local_override_by_map survives identical filter_hash and resets on changed hash.
+        let _ = state.mutate_and_save_config(|c| c.no_browser_fallback_enabled = false);
+        let cb = Arc::new(crate::callbacks::AppServerCallbacks::new(Arc::clone(&state)));
+        state.server.set_callbacks(Some(cb));
+        let rt = tokio::runtime::Runtime::new().expect("wave5 tokio rt");
+        let port = rt.block_on(state.server.start()).expect("start wave5 sync server");
+        let p_initial = json!({ "tab_id": "tab-w5", "provider": "hoyolab", "map_id": 2, "active_label_ids": [17] });
+        rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let body = serde_json::to_vec(&json!({ "tab_id": "tab-w5", "provider": "hoyolab", "map_id": 2, "pins": [], "active_label_ids": [17] })).unwrap();
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!(
+                "POST /lan_pins HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-GH-Caller-Tier: map-tab\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            s.write_all(&body).await.unwrap();
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf).await;
+        });
+        assert_eq!(state.pin_source_mode(), "browser_live");
+        let _ = state.sync_live_web_filters_from_payload(&p_initial, false);
+        // Local toggle creates override [17, 18].
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel { map_id: 2, label_id: 18 });
+        let ov1 = state.active_hoyolab_live_filters(2).expect("override active");
+        assert!(ov1.contains(&17) && ov1.contains(&18));
+        // Identical web payload -> override MUST survive!
+        let _ = state.sync_live_web_filters_from_payload(&p_initial, false);
+        let ov2 = state.active_hoyolab_live_filters(2).expect("override survives identical web hash");
+        assert!(ov2.contains(&17) && ov2.contains(&18));
+        // Changed web payload [18] -> override MUST reset to [18]!
+        let p_changed = json!({ "tab_id": "tab-w5", "provider": "hoyolab", "map_id": 2, "active_label_ids": [18] });
+        let _ = state.sync_live_web_filters_from_payload(&p_changed, false);
+        let after_web = state.active_hoyolab_live_filters(2).expect("web filter active");
+        assert_eq!(after_web.into_iter().collect::<Vec<_>>(), vec![18]);
+        rt.block_on(state.server.stop());
+
+        // 6. localized_short_map_name for submaps 36, 37, 40 across all 5 languages.
+        for lang in ["en", "vi", "ja", "ru", "zh-hans"] {
+            let n36 = AppState::localized_short_map_name(36, lang);
+            let n37 = AppState::localized_short_map_name(37, lang);
+            let n40 = AppState::localized_short_map_name(40, lang);
+            assert!(!n36.is_empty() && !n37.is_empty() && !n40.is_empty());
+            assert!(n36 != n37 && n37 != n40 && n36 != n40, "distinct submap names for {lang}");
+        }
+
+        // 7. Cross-provider sync_journal isolation: raw numeric HoYoLAB pin op while active account is
+        //    AppSample routes to AccountKey::offline_local() instead of polluting AppSample slot.
+        let as_acct = AccountKey::new(SyncProvider::Appsample, "appsample:abcdef0123456789").unwrap();
+        {
+            let mut j = state.sync_journal.lock().unwrap();
+            let _ = j.ingest_web_snapshot(
+                as_acct.clone(),
+                2,
+                std::collections::BTreeSet::from(["appsample:123".to_owned()]),
+                true,
+                1000,
+            );
+        }
+        state.record_local_journal_op(2, "990011", PinOpAction::Mark);
+        {
+            let mut j = state.sync_journal.lock().unwrap();
+            assert_eq!(j.pending_ops_for_account(&as_acct), 0, "must not pollute AppSample slot");
+            assert!(
+                !j.effective_marked_set(&as_acct, 2).contains("990011"),
+                "must not insert raw HoYoLAB id into AppSample baseline"
+            );
+            assert!(
+                j.effective_marked_set(&AccountKey::offline_local(), 2).contains("990011"),
+                "raw HoYoLAB id must route cleanly to offline_local baseline"
+            );
+        }
+
+        // 9. Warm-cache build_world_map_snapshot latency.
+        let _ = state.build_world_map_snapshot(2, None);
+        let mut durs_ms = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let _ = state.build_world_map_snapshot(2, None);
+            durs_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        durs_ms.sort_by(|a, b| a.total_cmp(b));
+        let med_ms = durs_ms[durs_ms.len() / 2];
+        eprintln!("[wm-snapshot warm] med={med_ms:.3}ms p90={:.3}ms", durs_ms[18]);
+        #[cfg(not(debug_assertions))]
+        assert!(med_ms < 2.0, "warm build_world_map_snapshot median >= 2ms: {med_ms:.3}ms");
+        #[cfg(debug_assertions)]
+        assert!(med_ms < 100.0, "debug warm build_world_map_snapshot too slow: {med_ms:.3}ms");
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_last_web_tab_skips_video_loading_and_records_local_marks_immediately() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_instant_disconnect_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let state = make_test_state(&root);
+        state.server.set_callbacks(Some(Arc::new(
+            crate::callbacks::AppServerCallbacks::new(Arc::clone(&state)),
+        )));
+        state.guide_video_state.lock().unwrap().runtime = Some(tokio::runtime::Handle::current());
+        let port = state.server.start().await.unwrap();
+        async fn post_json(port: u16, path: &str, payload: Value) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let body = serde_json::to_vec(&payload).unwrap();
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-GH-Caller-Tier: map-tab\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            s.write_all(&body).await.unwrap();
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // Simulate active HoYoLAB tab.
+        let r_open = post_json(
+            port,
+            "/tab_visibility",
+            json!({
+                "tab_id": "tab-live",
+                "provider_id": "hoyolab",
+                "visible": true,
+                "focused": true,
+                "interacted": true,
+                "closing": false
+            }),
+        )
+        .await;
+        assert!(r_open.starts_with("HTTP/1.1 200"), "open resp: {r_open}");
+        assert_eq!(state.pin_source_mode(), "browser_live");
+
+        // Close last tab -> instant fallback to no_browser_local (no 10s blind window).
+        let r_close = post_json(
+            port,
+            "/tab_visibility",
+            json!({
+                "tab_id": "tab-live",
+                "provider_id": "hoyolab",
+                "visible": false,
+                "focused": false,
+                "interacted": false,
+                "closing": true,
+                "no_tabs_remaining": true
+            }),
+        )
+        .await;
+        assert!(r_close.starts_with("HTTP/1.1 200"), "close resp: {r_close}");
+        assert_eq!(state.pin_source_mode(), "no_browser_local");
+
+        // Pressing Alt+H on a pin with a video MUST NOT enter video loading when browser is closed.
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"),
+            serde_json::to_vec(&json!({
+                "retcode": 0,
+                "data": { "point_list": [{ "id": 12345, "label_id": 5, "x_pos": 20.0, "y_pos": 10.0 }] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_tree_map2_v1.json"),
+            serde_json::to_vec(&json!({
+                "retcode": 0,
+                "data": { "tree": [{ "id": 1, "name": "Oculi", "children": [{ "id": 5, "name": "Anemoculus" }] }] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = state.local_catalog.load_or_build_from_disk(2).unwrap();
+
+        let mut p = NavPin::new("12345", "Test Pin", 10.0, 20.0);
+        p.video_url = "https://www.bilibili.com/video/BV1xx411c7mD?p=1&t=10".to_owned();
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![p.clone()], false, None);
+            let _ = nav.select_target(&p.id);
+        }
+        let _ = state.mutate_and_save_config(|cfg| {
+            cfg.nav_hud_guide_video_enabled = true;
+            cfg.no_browser_fallback_enabled = true;
+        });
+        state.handle_nav_guide_hotkey();
+        assert!(state.nav_hud.is_guide_open());
+        assert!(
+            !state.nav_hud.is_guide_video_active(),
+            "Alt+H must fall back to image immediately when last Web Map tab closed"
+        );
+
+        // Marking via Alt+F right after closing tab writes into sync_journal immediately.
+        state.handle_nav_mark_hotkey();
+        assert!(
+            state
+                .sync_journal
+                .lock()
+                .unwrap()
+                .is_effectively_marked(2, "12345"),
+            "mark right after closing last Web Map tab must not be lost during the old 10s window"
+        );
+
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn alt_e_in_active_route_explains_route_lock_and_restored_route_arms_notice() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_route_alt_e_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let state = make_test_state(&root);
+
+        let doc = RouteDocument {
+            title: "Liyue Chest Run".to_owned(),
+            map_id: 2,
+            sections: vec![gh_core::route_doc::RouteSection {
+                index: 0,
+                name: "Part 1".to_owned(),
+                color: "#38bdf8".to_owned(),
+                stops: vec![gh_core::route_doc::RouteStop {
+                    id: "5001".to_owned(),
+                    name: "Chest 1".to_owned(),
+                    lat: 100.0,
+                    lng: 200.0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        save_persisted_route_state(
+            &state.paths.route_state_path(),
+            &gh_core::route_doc::PersistedRouteState {
+                active_inline_doc: Some(doc),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state.init_route_persistence();
+        assert_eq!(
+            state
+                .restored_route_notice_pending
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(title, sec, total)| (title.as_str(), *sec, *total)),
+            Some(("Liyue Chest Run", 1, 1)),
+            "startup restore must arm a one-shot route notice"
+        );
+        state.maybe_show_restored_route_notice(None);
+        assert!(state.restored_route_notice_pending.lock().unwrap().is_none());
+
+        // Single-stop route + Alt+E flashes the explicit route-lock explanation instead of generic next.
+        state.handle_nav_next_hotkey();
+        let flash_text = state.nav_hud.flash_text().unwrap_or_default();
+        assert!(
+            flash_text.contains("Liyue Chest Run"),
+            "Alt+E in active route must name the blocking route, got: {flash_text:?}"
+        );
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_app_filter_survives_web_reconnect_until_explicit_sync_or_web_change() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_hybrid_filter_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = make_test_state(&root);
+        let _ = state.mutate_and_save_config(|c| c.no_browser_fallback_enabled = true);
+        let cb = Arc::new(crate::callbacks::AppServerCallbacks::new(Arc::clone(&state)));
+        state.server.set_callbacks(Some(cb));
+        let rt = tokio::runtime::Runtime::new().expect("hybrid filter tokio rt");
+        let port = rt.block_on(state.server.start()).expect("start sync server");
+
+        let post_lan_pins = |tab_id: &str, labels: &[u32], area_id: i32| {
+            let body = serde_json::to_vec(&json!({
+                "tab_id": tab_id,
+                "provider": "hoyolab",
+                "map_id": 2,
+                "active_area_id": area_id,
+                "pins": [],
+                "active_label_ids": labels,
+            }))
+            .unwrap();
+            rt.block_on(async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                let req = format!(
+                    "POST /lan_pins HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-GH-Caller-Tier: map-tab\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                s.write_all(req.as_bytes()).await.unwrap();
+                s.write_all(&body).await.unwrap();
+                let mut buf = Vec::new();
+                let _ = s.read_to_end(&mut buf).await;
+            });
+        };
+
+        // 1. Offline App Map edit marks map 2 as edited offline.
+        assert_eq!(state.pin_source_mode(), "no_browser_local");
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel {
+            map_id: 2,
+            label_id: 17,
+        });
+        assert!(state.local_filters_edited_offline.lock().unwrap().contains(&2));
+        assert_eq!(
+            state
+                .local_filters
+                .lock()
+                .unwrap()
+                .active_labels(2)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![17]
+        );
+
+        // 2. Reconnecting HoYoLAB with [23] preserves offline edit [17] until explicit sync.
+        post_lan_pins("tab-h1", &[23], 3);
+        assert_eq!(state.pin_source_mode(), "browser_live");
+        assert!(state.is_hoyolab_live_filter_overridden(2));
+        assert_eq!(
+            state
+                .active_hoyolab_live_filters(2)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![17]
+        );
+        // Area stays untouched while overridden.
+        assert_eq!(state.wm_selected_area_id.load(Ordering::Acquire), 0);
+
+        // Identical Web payload keeps override intact.
+        post_lan_pins("tab-h1", &[23], 3);
+        assert!(state.is_hoyolab_live_filter_overridden(2));
+        assert_eq!(
+            state
+                .active_hoyolab_live_filters(2)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![17]
+        );
+
+        // 3. Explicit [Pull from Web] clears override and pulls labels + area_id.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SyncFiltersFromWeb {
+            map_id: 2,
+        });
+        assert!(!state.is_hoyolab_live_filter_overridden(2));
+        assert_eq!(
+            state
+                .active_hoyolab_live_filters(2)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![23]
+        );
+        assert_eq!(
+            state
+                .local_filters
+                .lock()
+                .unwrap()
+                .active_labels(2)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![23]
+        );
+        assert_eq!(state.wm_selected_area_id.load(Ordering::Acquire), 3);
+
+        // 4. Disconnect, edit offline again, reconnect with same web [23] -> preserved,
+        //    then changing Web filter to [29] takes precedence automatically.
+        let close_body = serde_json::to_vec(&json!({
+            "tab_id": "tab-h1",
+            "provider_id": "hoyolab",
+            "visible": false,
+            "focused": false,
+            "interacted": false,
+            "closing": true,
+            "no_tabs_remaining": true
+        }))
+        .unwrap();
+        rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let req = format!(
+                "POST /tab_visibility HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-GH-Caller-Tier: map-tab\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                close_body.len()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            s.write_all(&close_body).await.unwrap();
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf).await;
+        });
+        assert_eq!(state.pin_source_mode(), "no_browser_local");
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel {
+            map_id: 2,
+            label_id: 18,
+        });
+        post_lan_pins("tab-h2", &[23], 3);
+        assert!(state.is_hoyolab_live_filter_overridden(2));
+        assert_eq!(
+            state
+                .active_hoyolab_live_filters(2)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![18, 23]
+        );
+        post_lan_pins("tab-h2", &[29], 2);
+        assert!(!state.is_hoyolab_live_filter_overridden(2));
+        assert_eq!(
+            state
+                .active_hoyolab_live_filters(2)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![29]
+        );
+
+        rt.block_on(state.server.stop());
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guide_source_setting_switches_between_auto_community_and_hoyolab() {
+        use gh_net::community_guide::CommunitySource;
+        use gh_net::pin_guide::{PinGuideConfig, PinGuideFetcher};
+        use std::io::Cursor;
+
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_guide_source_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            lang_getter: Arc::new(|| "en".to_owned()),
+            fetch_json: Some(Arc::new(|url| {
+                if url.contains("point_id=777111") {
+                    Ok(json!({
+                        "retcode": 0,
+                        "data": { "info": { "content": "HoYoLAB official hint", "img": "" } }
+                    }))
+                } else if url.contains("cache-v2.lemonapi.com/comments/v2") {
+                    Ok(json!({
+                        "data": {
+                            "summary": { "content": "Community tip" },
+                            "comments": [
+                                { "content": "Climb the cliff", "lang": "en", "vote": 9, "image": "/gim/comments/o17/888/shot1.jpg" }
+                            ]
+                        }
+                    }))
+                } else {
+                    Err(format!("unexpected json url: {url}"))
+                }
+            })),
+            fetch_bytes: Some(Arc::new(|_url| {
+                let mut out = Cursor::new(Vec::new());
+                let img = image::RgbImage::new(640, 360);
+                image::DynamicImage::ImageRgb8(img)
+                    .write_to(&mut out, image::ImageFormat::Png)
+                    .unwrap();
+                Ok(out.into_inner())
+            })),
+            ..Default::default()
+        });
+
+        let state = make_test_state_with_guide_fetcher(&root, fetcher);
+        state
+            .guide_fetcher
+            .register_community_source("appsample:888", CommunitySource::appsample("o17", "888").unwrap());
+        let pin = NavPin {
+            id: "777111".to_owned(),
+            map_id: 2,
+            lat: 400.0,
+            lng: 300.0,
+            stop_kind: Some("collectible".to_owned()),
+            name: "Test Oculi".to_owned(),
+            ..Default::default()
+        };
+        let as_pin = NavPin {
+            id: "appsample:888".to_owned(),
+            map_id: 2,
+            lat: 402.0,
+            lng: 300.0,
+            name: "Nearby AppSample".to_owned(),
+            ..Default::default()
+        };
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![pin.clone(), as_pin], false, None);
+        }
+
+        let wait_desc = |needle: &str| -> String {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let desc = state
+                    .nav_controller
+                    .lock()
+                    .unwrap()
+                    .get_pin("777111")
+                    .map(|p| p.description.clone())
+                    .unwrap_or_default();
+                if desc.contains(needle) {
+                    return desc;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .get_pin("777111")
+                .map(|p| p.description.clone())
+                .unwrap_or_default()
+        };
+
+        // 1. `hoyolab` mode skips AppSample fallback even when HoYoLAB has empty image_url.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SetGuideSource(
+            "hoyolab".to_owned(),
+        ));
+        assert_eq!(state.config.read().unwrap().nav_hud_guide_source, "hoyolab");
+        state.ensure_guide(Some(&pin));
+        let desc_hoyo = wait_desc("HoYoLAB official hint");
+        assert!(desc_hoyo.contains("HoYoLAB official hint"), "got: {desc_hoyo:?}");
+        assert!(!desc_hoyo.contains("Climb the cliff"), "hoyolab mode must not pull community: {desc_hoyo:?}");
+
+        // 2. `community` mode prefers nearby AppSample community guide first.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SetGuideSource(
+            "community".to_owned(),
+        ));
+        assert_eq!(state.config.read().unwrap().nav_hud_guide_source, "community");
+        state.ensure_guide(Some(&pin));
+        let desc_comm = wait_desc("Climb the cliff");
+        assert!(desc_comm.contains("Climb the cliff"), "community mode must load AppSample guide: {desc_comm:?}");
+
+        // 3. `auto` mode works and persists cleanly via set_nav_hud.
+        let res = state.set_nav_hud(&json!({ "guide_source": "AUTO" })).unwrap();
+        assert_eq!(res["guide_source"], "auto");
+        assert_eq!(state.config.read().unwrap().nav_hud_guide_source, "auto");
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn teleport_ahead_updates_world_map_and_stale_snapshot_never_reverts_pose() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_teleport_ahead_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = make_test_state(&root);
+        state.world_map.set_headless(true);
+        {
+            let mut gs = state.game_state.lock().unwrap();
+            gs.last_pos = Some(json!({
+                "map_id": 2,
+                "world_x": 100.0,
+                "world_y": 200.0,
+                "is_underground": false
+            }));
+        }
+        state.open_world_map();
+        let before = state.world_map.ui_state_json();
+        assert_eq!(before["viewed_map_id"], json!(2));
+
+        // Teleport pushed ahead during loading screen while `gs.last_pos` is still old (100, 200).
+        let refreshed = state.push_world_map_player_ex(
+            2,
+            2500.0,
+            -1800.0,
+            Some(90.0),
+            Some(90.0),
+            false,
+            None,
+            String::new(),
+            true,
+        );
+        assert!(!refreshed);
+        // Unrelated snapshot refresh carrying unchanged stale `gs.last_pos` must NOT revert pose/camera.
+        state.refresh_world_map_if_open();
+        let after_stale = state.world_map.ui_state_json();
+        assert_eq!(after_stale["center_wx"], json!(2500.0));
+        assert_eq!(after_stale["center_wy"], json!(-1800.0));
+
+        // Cross-map teleport (2 -> 37) must switch viewed_map_id AND snap camera directly to pose.pos.
+        let refreshed_cross = state.push_world_map_player_ex(
+            37,
+            42.0,
+            -84.0,
+            Some(0.0),
+            Some(0.0),
+            false,
+            None,
+            String::new(),
+            true,
+        );
+        assert!(refreshed_cross);
+        let after_cross = state.world_map.ui_state_json();
+        assert_eq!(after_cross["viewed_map_id"], json!(37));
+        assert_eq!(after_cross["center_wx"], json!(42.0));
+        assert_eq!(after_cross["center_wy"], json!(-84.0));
+
+        state.close_world_map();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_teleport_to_submap_37_inherits_teyvat_filters_and_loads_catalog_immediately() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_submap37_offline_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = make_test_state(&root);
+        state.world_map.set_headless(true);
+        let _ = state.mutate_and_save_config(|c| c.no_browser_fallback_enabled = true);
+        assert_eq!(state.pin_source_mode(), "no_browser_local");
+
+        // User enabled global labels [17, 44] on Teyvat (map 2) only; map 37 was never visited.
+        {
+            let mut f = state.local_filters.lock().unwrap();
+            f.set_active_labels(2, [17, 44].into_iter().collect())
+                .unwrap();
+        }
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_pts_map37_v1.json"),
+            serde_json::to_vec(&json!({
+                "retcode": 0,
+                "data": {
+                    "point_list": [
+                        { "id": 370001, "label_id": 17, "x_pos": 10.0, "y_pos": 20.0 },
+                        { "id": 370002, "label_id": 44, "x_pos": 30.0, "y_pos": 40.0 }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_tree_map37_v1.json"),
+            serde_json::to_vec(&json!({
+                "retcode": 0,
+                "data": {
+                    "tree": [{
+                        "id": 1, "name": "Chests", "icon": "",
+                        "children": [
+                            { "id": 17, "name": "Common Chest", "icon": "", "children": [] },
+                            { "id": 44, "name": "Exquisite Chest", "icon": "", "children": [] }
+                        ]
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        state.open_world_map();
+        let _ = state.push_world_map_player_ex(
+            37,
+            10.0,
+            20.0,
+            Some(0.0),
+            Some(0.0),
+            false,
+            None,
+            String::new(),
+            true,
+        );
+        // Default listener fires once background load completes -> map 37 pins appear immediately.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.local_catalog.get_loaded_index(37).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.local_catalog.get_loaded_index(37).is_some());
+        let snap37 = state.build_world_map_snapshot(37, None);
+        assert_eq!(snap37.viewed_map_id, 37);
+        assert_eq!(
+            snap37.pins.len(),
+            2,
+            "submap 37 must inherit Teyvat filters [17, 44] offline without opening Web Map"
+        );
+
+        state.close_world_map();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_web_filter_updates_persist_for_offline_submaps_while_protecting_manual_edits() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let root = std::env::temp_dir().join(format!(
+            "gh_web_persist_m34_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = make_test_state(&root);
+        state.world_map.set_headless(true);
+        let _ = state.mutate_and_save_config(|c| c.no_browser_fallback_enabled = true);
+        let cb = Arc::new(crate::callbacks::AppServerCallbacks::new(Arc::clone(&state)));
+        state.server.set_callbacks(Some(cb));
+        let rt = tokio::runtime::Runtime::new().expect("web persist tokio rt");
+        let port = rt.block_on(state.server.start()).expect("start sync server");
+
+        let post_map_tab = |path: &str, body_val: Value| {
+            let body = serde_json::to_vec(&body_val).unwrap();
+            rt.block_on(async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                let req = format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-GH-Caller-Tier: map-tab\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                s.write_all(req.as_bytes()).await.unwrap();
+                s.write_all(&body).await.unwrap();
+                let mut buf = Vec::new();
+                let _ = s.read_to_end(&mut buf).await;
+            });
+        };
+
+        // 1. Live HoYoLAB updates on Map 2 ([17] -> [17, 44]) continuously persist to local_filters.json.
+        post_map_tab(
+            "/lan_pins",
+            json!({
+                "tab_id": "tab-w1",
+                "provider": "hoyolab",
+                "map_id": 2,
+                "active_area_id": 0,
+                "pins": [],
+                "active_label_ids": [17]
+            }),
+        );
+        post_map_tab(
+            "/lan_pins",
+            json!({
+                "tab_id": "tab-w1",
+                "provider": "hoyolab",
+                "map_id": 2,
+                "active_area_id": 0,
+                "pins": [],
+                "active_label_ids": [17, 44]
+            }),
+        );
+        let disk_after_web = LocalFilterState::load_or_default(&state.paths.local_filters_path());
+        assert_eq!(
+            disk_after_web.active_labels(2),
+            std::collections::BTreeSet::from([17, 44])
+        );
+        assert!(!disk_after_web.user_edited_maps.contains(&2));
+
+        // 2. Close Web Map and switch offline to Map 34 (Sea of Bygone Eras).
+        post_map_tab(
+            "/tab_visibility",
+            json!({
+                "tab_id": "tab-w1",
+                "provider_id": "hoyolab",
+                "visible": false,
+                "focused": false,
+                "interacted": false,
+                "closing": true,
+                "no_tabs_remaining": true
+            }),
+        );
+        assert_eq!(state.pin_source_mode(), "no_browser_local");
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_pts_map34_v1.json"),
+            serde_json::to_vec(&json!({
+                "retcode": 0,
+                "data": {
+                    "point_list": [
+                        { "id": 340001, "label_id": 17, "x_pos": -100.0, "y_pos": -500.0 }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_tree_map34_v1.json"),
+            serde_json::to_vec(&json!({
+                "retcode": 0,
+                "data": {
+                    "tree": [{
+                        "id": 1, "name": "Chests", "icon": "",
+                        "children": [
+                            { "id": 17, "name": "Common Chest", "icon": "", "children": [] },
+                            { "id": 999, "name": "Teyvat Only Zero", "icon": "", "children": [] }
+                        ]
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = state.local_catalog.load_or_build_from_disk(34);
+        let snap34 = state.build_world_map_snapshot(34, None);
+        assert_eq!(snap34.pins.len(), 1, "Map 34 must inherit persisted [17, 44] from Map 2");
+        assert_eq!(snap34.pins[0].id, "340001");
+        let shown_ids: Vec<u32> = snap34
+            .groups
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .map(|i| i.label_id)
+            .collect();
+        assert_eq!(
+            shown_ids,
+            vec![17],
+            "0/0 Teyvat-only category 999 must be hidden on sub-map 34"
+        );
+
+        // 3. Manual App Map edit sets user_edited_maps and survives reconnect with unchanged web filter,
+        //    then clears when clicking [Pull from Web] (SyncFiltersFromWeb) or on active web filter change.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel {
+            map_id: 2,
+            label_id: 521,
+        });
+        assert!(state.local_filters.lock().unwrap().user_edited_maps.contains(&2));
+
+        post_map_tab(
+            "/lan_pins",
+            json!({
+                "tab_id": "tab-w2",
+                "provider": "hoyolab",
+                "map_id": 2,
+                "active_area_id": 0,
+                "pins": [],
+                "active_label_ids": [17, 44]
+            }),
+        );
+        assert!(state.is_hoyolab_live_filter_overridden(2));
+        assert_eq!(
+            state.local_filters.lock().unwrap().active_labels(2),
+            std::collections::BTreeSet::from([17, 44, 521])
+        );
+
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SyncFiltersFromWeb {
+            map_id: 2,
+        });
+        assert!(!state.is_hoyolab_live_filter_overridden(2));
+        assert!(!state.local_filters.lock().unwrap().user_edited_maps.contains(&2));
+        assert_eq!(
+            state.local_filters.lock().unwrap().active_labels(2),
+            std::collections::BTreeSet::from([17, 44])
+        );
+
+        // Manual edit followed by active Web Map change replaces local_filters and clears user_edited_maps.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel {
+            map_id: 2,
+            label_id: 490,
+        });
+        assert!(state.local_filters.lock().unwrap().user_edited_maps.contains(&2));
+        post_map_tab(
+            "/lan_pins",
+            json!({
+                "tab_id": "tab-w2",
+                "provider": "hoyolab",
+                "map_id": 2,
+                "active_area_id": 0,
+                "pins": [],
+                "active_label_ids": [23]
+            }),
+        );
+        assert!(!state.is_hoyolab_live_filter_overridden(2));
+        assert!(!state.local_filters.lock().unwrap().user_edited_maps.contains(&2));
+        assert_eq!(
+            state.local_filters.lock().unwrap().active_labels(2),
+            std::collections::BTreeSet::from([23])
+        );
+
+        rt.block_on(state.server.stop());
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn foreign_live_provider_honors_app_filters_when_edited_or_wide_pins_empty() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_foreign_live_filters_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = make_test_state(&root);
+        let cb = Arc::new(crate::callbacks::AppServerCallbacks::new(Arc::clone(&state)));
+        state.server.set_callbacks(Some(cb));
+        let port = state.server.start().await.expect("start sync server");
+        std::fs::create_dir_all(&state.paths.cache_dir).unwrap();
+        let tree = json!({
+            "retcode": 0,
+            "data": {
+                "tree": [{
+                    "id": 1,
+                    "name": "Group",
+                    "children": [{"id": 5, "name": "Anemoculus", "icon": ""}]
+                }]
+            }
+        });
+        let list = json!({
+            "retcode": 0,
+            "data": {
+                "point_list": [
+                    {"id": 5001, "label_id": 5, "x_pos": -5000.0, "y_pos": -7000.0, "display_state": 1}
+                ]
+            }
+        });
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_tree_map2_v1.json"),
+            tree.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.paths.cache_dir.join("crossmap_hoyo_pts_map2_v1.json"),
+            list.to_string(),
+        )
+        .unwrap();
+        let _ = state.local_catalog.load_or_build_from_disk(2);
+
+        // Register a live AppSample client via `/tab_visibility` + `/poll?since=-1`.
+        let post_map_tab = |path: &'static str, body: Value| async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let body_bytes = serde_json::to_vec(&body).expect("serialize test JSON");
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect test sync_server");
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-GH-Caller-Tier: map-tab\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            stream.write_all(req.as_bytes()).await.expect("write header");
+            stream.write_all(&body_bytes).await.expect("write body");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.expect("read response");
+        };
+        post_map_tab(
+            "/tab_visibility",
+            json!({
+                "tab_id": "tab_appsample",
+                "provider_id": "appsample",
+                "visible": true,
+                "focused": true,
+                "interacted": true
+            }),
+        )
+        .await;
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect poll");
+            let req = format!(
+                "GET /poll?since=-1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.expect("write poll");
+            let mut raw = Vec::new();
+            let _ = stream.read_to_end(&mut raw).await;
+        }
+        {
+            let mut lf = state.local_filters.lock().unwrap();
+            // Even when persisted HoYoLAB `user_edited_maps` is set (the exact #ticket-0019 bug!),
+            // opening AppSample live must mirror AppSample's pins, filters, and marked progress —
+            // NEVER hijack them with unmarked HoYoLAB catalog pins (`0% 0/4957`).
+            lf.set_active_labels(2, std::collections::BTreeSet::from([5])).unwrap();
+            lf.show_marked_on_radar = true;
+            assert!(lf.user_edited_maps.contains(&2));
+        }
+        state.on_lan_pins_received(&json!({
+            "tab_id": "tab_appsample",
+            "provider_id": "appsample",
+            "map_id": 2,
+            "filter_sig": "seelie,chest",
+            "total_visible": 500,
+            "marked_visible": 320,
+            "names": ["Seelie", "Common Chest"],
+            "icon_urls": [],
+            "categories": [
+                {"id": 17, "name": "Seelie", "count": 400, "marked_count": 300},
+                {"id": 18, "name": "Common Chest", "count": 100, "marked_count": 20}
+            ],
+            "pins": [
+                ["appsample:999", -7005.0, -5005.0, 17, null, 0, 0, 0, 0, 0, -1],
+                ["appsample:998", -7010.0, -5010.0, 17, null, 1, 0, 0, 0, 0, -1]
+            ]
+        }));
+        *state.radar_pins.lock().unwrap() = Some((
+            2,
+            Arc::new(vec![
+                RadarPin {
+                    id: "appsample:999".to_owned(),
+                    lat: -7005.0,
+                    lng: -5005.0,
+                    label_id: 17,
+                    icon_url: None,
+                    floor_id: None,
+                    marked: false,
+                    is_underground: false,
+                    icon_sign: 0,
+                    z_level: 0,
+                    category: "Seelie".to_owned(),
+                },
+                RadarPin {
+                    id: "appsample:998".to_owned(),
+                    lat: -7010.0,
+                    lng: -5010.0,
+                    label_id: 17,
+                    icon_url: None,
+                    floor_id: None,
+                    marked: true,
+                    is_underground: false,
+                    icon_sign: 0,
+                    z_level: 0,
+                    category: "Seelie".to_owned(),
+                },
+            ]),
+        ));
+        state.radar_pins_gen.fetch_add(1, Ordering::Release);
+
+        let snap_live = state.build_world_map_snapshot(2, None);
+        assert_eq!(snap_live.pin_source_mode, "browser_live");
+        assert!(!snap_live.web_filter_overridden);
+        assert_eq!(snap_live.region_collected, 320);
+        assert_eq!(snap_live.region_total, 500);
+        assert_eq!(snap_live.groups[0].name, "AppSample");
+        assert_eq!(snap_live.groups[0].items[0].name, "Seelie");
+        assert_eq!(snap_live.groups[0].items[0].collected_count, 300);
+        assert_eq!(snap_live.groups[0].items[0].total_count, 400);
+        assert_eq!(snap_live.pins.len(), 2);
+        assert!(snap_live.pins.iter().any(|p| p.id == "appsample:999" && !p.marked));
+        assert!(snap_live.pins.iter().any(|p| p.id == "appsample:998" && p.marked));
+
+        // Toggling `show_marked` OFF hides already-marked AppSample pins cleanly.
+        {
+            state.local_filters.lock().unwrap().show_marked_on_radar = false;
+        }
+        let snap_unmarked_only = state.build_world_map_snapshot(2, None);
+        assert_eq!(snap_unmarked_only.pins.len(), 1);
+        assert_eq!(snap_unmarked_only.pins[0].id, "appsample:999");
+
+        // Explicitly toggling a HoYoLAB App filter while AppSample is live enters session
+        // override mode (`web_filter_overridden == true`) and immediately enables the clicked
+        // label on the first click (P1 #10: no stale double-click required), then `SyncFiltersFromWeb` snaps back.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel {
+            map_id: 2,
+            label_id: 5,
+        });
+        let snap_override = state.build_world_map_snapshot(2, None);
+        assert!(snap_override.web_filter_overridden);
+        assert_eq!(snap_override.pins.len(), 1);
+        assert_eq!(snap_override.pins[0].id, "5001");
+        // Clicking label 5 a second time toggles it off cleanly while keeping override active.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel {
+            map_id: 2,
+            label_id: 5,
+        });
+        let snap_toggled_off = state.build_world_map_snapshot(2, None);
+        assert!(snap_toggled_off.web_filter_overridden);
+        assert!(snap_toggled_off.pins.is_empty());
+
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::SyncFiltersFromWeb {
+            map_id: 2,
+        });
+        let snap_resynced = state.build_world_map_snapshot(2, None);
+        assert!(!snap_resynced.web_filter_overridden);
+        assert_eq!(snap_resynced.pins.len(), 1);
+        assert_eq!(snap_resynced.pins[0].id, "appsample:999");
+
+        // Changing filters on AppSample web map also clears any session override automatically.
+        state.set_live_web_filter_override(2, std::collections::BTreeSet::from([5]));
+        assert!(state.is_live_web_filter_overridden(2));
+        state.on_lan_pins_received(&json!({
+            "tab_id": "tab_appsample",
+            "provider_id": "appsample",
+            "map_id": 2,
+            "filter_sig": "seelie",
+            "total_visible": 400,
+            "marked_visible": 300,
+            "names": ["Seelie"],
+            "icon_urls": [],
+            "categories": [{"id": 17, "name": "Seelie", "count": 400, "marked_count": 300}],
+            "pins": [["appsample:999", -7005.0, -5005.0, 17, null, 0, 0, 0, 0, 0, -1]]
+        }));
+        assert!(!state.is_live_web_filter_overridden(2));
+
+        // When browser closes cleanly into No-Browser mode even WITH persisted `user_edited_maps`,
+        // cached AppSample pins + progress stay visible (never replaced by 0%-marked HoYoLAB pins).
+        post_map_tab(
+            "/tab_visibility",
+            json!({
+                "tab_id": "tab_appsample",
+                "provider_id": "appsample",
+                "visible": false,
+                "closing": true,
+                "no_tabs_remaining": true
+            }),
+        )
+        .await;
+        let snap_offline = state.build_world_map_snapshot(2, None);
+        assert_eq!(snap_offline.pin_source_mode, "no_browser_local");
+        assert_eq!(snap_offline.region_collected, 300);
+        assert_eq!(snap_offline.region_total, 400);
+        assert_eq!(snap_offline.pins.len(), 1);
+        assert_eq!(snap_offline.pins[0].id, "appsample:999");
+
+        state.server.stop().await;
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn alt_f12_creates_zip_immediately_when_no_browser_connected() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_alt_f12_no_browser_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = make_test_state(&root);
+        assert!(!state.server.has_active_client(10.0));
+        let bundle = state.handle_debug_action("hotkey_debug", "", false);
+        assert_eq!(bundle["success"], json!(true));
+        assert_eq!(
+            bundle["zip_created"],
+            json!(true),
+            "Alt+F12 without any browser connected must create a ready-to-share .zip immediately"
+        );
+        let zip_name = bundle["zip_name"].as_str().unwrap_or("");
+        assert!(zip_name.ends_with(".zip"), "expected zip_name, got {zip_name:?}");
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn closing_browser_and_cold_no_browser_start_preserve_pins_for_all_four_providers() {
+        for (provider, pin_id, cat_name) in [
+            ("appsample", "appsample:32432", "Seelie"),
+            ("kongying", "kongying:7788", "Chest"),
+            ("hoyolab", "5001", "Anemoculus"),
+            ("miyoushe", "5002", "Geoculus"),
+        ] {
+            let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "gh_app_4map_offline_{provider}_{}_{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+
+            // Session 1: receive `/lan_pins` from provider (even while World Map & Radar are closed),
+            // then browser closes -> `on_active_owner_changed(None, provider)`.
+            {
+                let state = make_test_state(&root);
+                state.on_lan_pins_received(&json!({
+                    "provider_id": provider,
+                    "map_id": 2,
+                    "names": [cat_name],
+                    "icon_urls": [],
+                    "categories": [{"id": 5, "name": cat_name, "count": 1}],
+                    "pins": [[pin_id, -7005.0, -5005.0, 5, null, 0, 0, 0, 0, 0, -1]]
+                }));
+                // Simulate browser closing cleanly.
+                state.on_active_owner_changed(None, provider);
+
+                // Even without a browser (no_browser_local) and with no HoYoLAB catalog loaded,
+                // App Map & Mini-HUD keep the synced pin alive!
+                let snap = state.build_world_map_snapshot(2, None);
+                assert_eq!(snap.pin_source_mode, "no_browser_local");
+                assert!(
+                    snap.pins.iter().any(|p| p.id == pin_id),
+                    "provider {provider}: pin {pin_id} vanished after closing browser"
+                );
+                let _ = state.refresh_local_pins_from_loaded_index(2, -7000.0, -5000.0);
+                assert!(
+                    state.nav_controller.lock().unwrap().get_pin(pin_id).is_some(),
+                    "provider {provider}: Mini-HUD lost nearby pin {pin_id} after closing browser"
+                );
+
+                state.nav_hud.close();
+                state.hud_toast.close();
+                state.guide_fetcher.stop();
+                state.audio.close();
+                state.capturer.close();
+            }
+
+            // Session 2: cold restart with ZERO browser ever opened!
+            // Synced pins must reload from `foreign_pins_cache_v1.json` immediately and support offline marking.
+            {
+                let state2 = make_test_state(&root);
+                let snap2 = state2.build_world_map_snapshot(2, None);
+                assert_eq!(snap2.pin_source_mode, "no_browser_local");
+                assert!(
+                    snap2.pins.iter().any(|p| p.id == pin_id && !p.marked),
+                    "provider {provider}: pin {pin_id} missing on cold no-browser launch"
+                );
+                state2.record_local_journal_op(2, pin_id, PinOpAction::Mark);
+                let snap3 = state2.build_world_map_snapshot(2, None);
+                assert!(
+                    !snap3.pins.iter().any(|p| p.id == pin_id),
+                    "provider {provider}: marked pin {pin_id} should hide when show_marked is false"
+                );
+                state2.nav_hud.close();
+                state2.hud_toast.close();
+                state2.guide_fetcher.stop();
+                state2.audio.close();
+                state2.capturer.close();
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn b1_b4_b6_b8_p1_edge_cases_for_multibrowser_and_offline_sync() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_edge_audit_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = make_test_state(&root);
+
+        // 1. B1: Unmarked cached AppSample & Kongying pins are locally managed offline.
+        state.on_lan_pins_received(&json!({
+            "provider_id": "appsample",
+            "map_id": 2,
+            "names": ["Seelie"],
+            "icon_urls": [],
+            "categories": [{"id": 0, "name": "Seelie", "count": 2}],
+            "pins": [
+                ["appsample:111", -7001.0, -5001.0, 0, null, 0, 0, 0, 0, 0, -1],
+                ["appsample:222", -7002.0, -5002.0, 0, null, 1, 0, 0, 0, 0, -1]
+            ]
+        }));
+        let as_pin = NavPin {
+            id: "appsample:111".to_owned(),
+            map_id: 2,
+            lat: -7001.0,
+            lng: -5001.0,
+            ..Default::default()
+        };
+        assert!(
+            state.is_locally_managed_pin(&as_pin),
+            "B1: unmarked cached AppSample pin must be locally managed for offline Alt+F"
+        );
+
+        // 2. B8(a): TogglePinMark unmarks a web-marked AppSample pin even with no journal baseline.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::TogglePinMark {
+            map_id: 2,
+            pin_id: "appsample:222".to_owned(),
+        });
+        {
+            let cache = state.foreign_pins_cache.lock().unwrap();
+            let p222 = cache.find_pin(2, "appsample:222").expect("pin 222");
+            assert!(
+                !p222.marked,
+                "B8(a): TogglePinMark must unmark a web-marked pin with no journal baseline"
+            );
+        }
+
+        // 3. B6: Turning Radar ON offline never clobbers offline marks with stale LAN snapshot.
+        state.record_local_journal_op(2, "appsample:111", PinOpAction::Mark);
+        state.lan_companion.update_pins_snapshot(json!({
+            "provider_id": "appsample",
+            "map_id": 2,
+            "names": ["Seelie"],
+            "pins": [["appsample:111", -7001.0, -5001.0, 0, null, 0, 0, 0, 0, 0, -1]]
+        }));
+        state.apply_radar_enabled(true);
+        {
+            let cache = state.foreign_pins_cache.lock().unwrap();
+            let p111 = cache.find_pin(2, "appsample:111").expect("pin 111");
+            assert!(
+                p111.marked,
+                "B6: apply_radar_enabled offline must never overwrite foreign_pins_cache mark"
+            );
+        }
+        state.shutdown_radar();
+
+        // 4. P1 #10: Clicking label 17 when leaving foreign view enables 17 on first click even if
+        //    old HoYoLAB local_filters already had 17 selected.
+        {
+            let mut f = state.local_filters.lock().unwrap();
+            let _ = f.set_active_labels(2, std::collections::BTreeSet::from([17]));
+        }
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ToggleLabel {
+            map_id: 2,
+            label_id: 17,
+        });
+        {
+            let f = state.local_filters.lock().unwrap();
+            assert!(
+                f.effective_active_labels(2).contains(&17),
+                "P1 #10: ToggleLabel leaving foreign view must enable clicked label on first click"
+            );
+        }
+
+        // 5. B4: ClearFilters offline must NOT flood stale cached AppSample pins back onto map.
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ClearFilters { map_id: 2 });
+        let snap_cleared = state.build_world_map_snapshot(2, None);
+        assert!(
+            snap_cleared.pins.is_empty(),
+            "B4: ClearFilters offline must keep pins empty instead of leaking cached foreign pins"
+        );
+
+        // 6. P1 #15: NAV_MARK error feedback rolls back optimistic mirror_live_pin_mark.
+        state.mirror_live_pin_mark(2, "appsample:222", true);
+        assert!(
+            state
+                .foreign_pins_cache
+                .lock()
+                .unwrap()
+                .find_pin(2, "appsample:222")
+                .unwrap()
+                .marked
+        );
+        let cb = crate::callbacks::AppServerCallbacks::new(Arc::clone(&state));
+        let _ = gh_core::traits::ServerCallbacks::on_action_feedback(
+            &cb,
+            &json!({
+                "event_type": "NAV_MARK",
+                "action": "mark",
+                "status": "error",
+                "pin_id": "appsample:222",
+                "map_id": 2
+            }),
+        );
+        assert!(
+            !state
+                .foreign_pins_cache
+                .lock()
+                .unwrap()
+                .find_pin(2, "appsample:222")
+                .unwrap()
+                .marked,
+            "P1 #15: NAV_MARK error feedback must roll back optimistic live mark"
+        );
+
+        // 7. P1 #9: Provider-scoped set_pin_marked prevents hoyolab vs miyoushe cross-mutation.
+        state.on_lan_pins_received(&json!({
+            "provider_id": "hoyolab",
+            "map_id": 2,
+            "names": ["Chest"],
+            "pins": [["90001", 10.0, 20.0, 17, null, 0, 0, 0, 0, 0, -1]]
+        }));
+        state.on_lan_pins_received(&json!({
+            "provider_id": "miyoushe",
+            "map_id": 2,
+            "names": ["Chest"],
+            "pins": [["90001", 10.0, 20.0, 17, null, 0, 0, 0, 0, 0, -1]]
+        }));
+        {
+            let mut cache = state.foreign_pins_cache.lock().unwrap();
+            let _ = cache.set_pin_marked_for_provider(Some("hoyolab"), 2, "90001", true);
+            assert!(
+                cache
+                    .find_pin_for_provider(Some("hoyolab"), 2, "90001")
+                    .unwrap()
+                    .marked
+            );
+            assert!(
+                !cache
+                    .find_pin_for_provider(Some("miyoushe"), 2, "90001")
+                    .unwrap()
+                    .marked,
+                "P1 #9: marking pin on hoyolab must not mutate miyoushe cache"
+            );
         }
 
         state.nav_hud.close();

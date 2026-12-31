@@ -271,6 +271,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnCopyLanUrl = document.getElementById('btn-copy-lan-url');
   const lanClientsText = document.getElementById('lan-clients-text');
   const btnLaunchBorderless = document.getElementById('btn-launch-borderless');
+  const autostartTray = document.getElementById('autostart-tray');
+  const toggleAutostart = document.getElementById('toggle-autostart');
+  const autostartHint = document.getElementById('autostart-hint');
+  let currentAutostartSupported = false;
 
   // Tab 3: Paimon.moe Wish Import
   const wishCachePill = document.getElementById('wish-cache-pill');
@@ -327,7 +331,8 @@ document.addEventListener('DOMContentLoaded', () => {
     route_stop: ['alt+f7', 'Alt + F7'],
     nav_unlock: ['alt+f2', 'Alt + F2'],
     nav_detour: ['alt+v', 'Alt + V'],
-    nav_floor: ['alt+b', 'Alt + B']
+    nav_floor: ['alt+b', 'Alt + B'],
+    world_map_toggle: ['alt+m', 'Alt + M']
   };
   for (const [navKey, [navVal, navDisp]] of Object.entries(NAV_HOTKEY_DEFAULTS)) {
     const box = document.getElementById(`rec-box-${navKey}`);
@@ -522,6 +527,28 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const popupShellEl = document.querySelector('.popup-shell');
 
+  function syncAutostartUI() {
+    if (!autostartTray || !toggleAutostart) return;
+    if (!currentConnected) {
+      toggleAutostart.disabled = true;
+      autostartTray.classList.add('is-disabled');
+      if (autostartHint) autostartHint.hidden = true;
+      return;
+    }
+    if (!currentAutostartSupported) {
+      toggleAutostart.disabled = true;
+      autostartTray.classList.add('is-disabled');
+      if (autostartHint) {
+        autostartHint.textContent = t('popup.autostart.unsupported_hint');
+        autostartHint.hidden = false;
+      }
+      return;
+    }
+    toggleAutostart.disabled = false;
+    autostartTray.classList.remove('is-disabled');
+    if (autostartHint) autostartHint.hidden = true;
+  }
+
   function syncDesktopAvailabilityUI() {
     const off = !currentConnected;
     if (popupShellEl) popupShellEl.classList.toggle('is-desktop-offline', off);
@@ -573,6 +600,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     syncRadarResetVisibility();
     syncSaveHotkeysBtnState();
+    syncAutostartUI();
   }
 
   function setBtnLabel(btn, text) {
@@ -590,6 +618,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const provId = selectMapProvider ? String(selectMapProvider.value || 'hoyolab') : 'hoyolab';
     const providerNames = {
       hoyolab: 'HoYoLAB',
+      miyoushe: t('popup.provider.miyoushe'),
       kongying: 'Kongying',
       appsample: 'AppSample',
       mapgenie: 'MapGenie'
@@ -642,6 +671,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
     syncSaveHotkeysBtnState();
+    syncAutostartUI();
     if (!diagHasCustomStatus) {
       diagStatus.textContent = t('popup.diag.ready');
     }
@@ -958,7 +988,7 @@ document.addEventListener('DOMContentLoaded', () => {
       mapTabStatus.textContent = baseTabText;
     }
 
-    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.15.2';
+    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.16.1';
     const curVerText = verRaw.startsWith('v') ? verRaw : `v${verRaw}`;
     const updSummary = (currentUpdateState && typeof currentUpdateState === 'object')
       ? currentUpdateState
@@ -1093,9 +1123,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (currentLastStatus && typeof currentLastStatus === 'object') {
-      if (typeof currentLastStatus.auto_sync_m === 'boolean' && !isControlBusy('auto_sync')) {
+      if (toggleAutoSync && typeof currentLastStatus.auto_sync_m === 'boolean' && !isControlBusy('auto_sync')) {
         toggleAutoSync.checked = currentLastStatus.auto_sync_m;
       }
+      if (typeof currentLastStatus.autostart_supported === 'boolean') {
+        currentAutostartSupported = currentLastStatus.autostart_supported;
+      }
+      if (toggleAutostart && typeof currentLastStatus.autostart_enabled === 'boolean' && !isControlBusy('autostart')) {
+        toggleAutostart.checked = currentLastStatus.autostart_enabled;
+      }
+      syncAutostartUI();
       if (toggleMinimapTracking && typeof currentLastStatus.minimap_tracking === 'boolean' && !isControlBusy('minimap_tracking')) {
         toggleMinimapTracking.checked = currentLastStatus.minimap_tracking;
       }
@@ -1237,7 +1274,7 @@ document.addEventListener('DOMContentLoaded', () => {
       toggleCompactUi.checked = Boolean(storedPrefs.gh_compact_ui);
     }
     if (selectMapProvider && typeof storedPrefs.gh_preferred_provider === 'string') {
-      const allowed = ['hoyolab', 'kongying', 'appsample', 'mapgenie'];
+      const allowed = ['hoyolab', 'miyoushe', 'kongying', 'appsample', 'mapgenie'];
       if (allowed.includes(storedPrefs.gh_preferred_provider)) {
         selectMapProvider.value = storedPrefs.gh_preferred_provider;
       }
@@ -3410,7 +3447,7 @@ document.addEventListener('DOMContentLoaded', () => {
     btnRouteOpenUrl.addEventListener('click', async () => {
       if (btnRouteOpenUrl.disabled) return;
       const rawUrl = (inputRouteUrl.value || '').trim();
-      if (!rawUrl.startsWith('https://act.hoyolab.com/ys/app/interactive-map/')) {
+      if (!window.GHMapProviders.routeUrlProvider(rawUrl)) {
         showFeedback(t('popup.route.invalid_url'), 'warn', 2800);
         return;
       }
@@ -3538,6 +3575,31 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         showFeedback(t('popup.lan.copied'), 'success', 1800);
       } catch (e) {}
+    });
+  }
+
+  if (toggleAutostart) {
+    toggleAutostart.addEventListener('change', () => {
+      const want = Boolean(toggleAutostart.checked);
+      showFeedback('');
+      runControlSerialized('autostart', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_autostart', 'POST', { enabled: w });
+        if (hasMore()) return;
+        if (res && res.ok && res.data && typeof res.data.autostart_supported === 'boolean') {
+          currentAutostartSupported = res.data.autostart_supported;
+        }
+        if (res && res.ok && res.data && res.data.ok) {
+          const on = Boolean(res.data.autostart_enabled);
+          toggleAutostart.checked = on;
+          syncAutostartUI();
+          showFeedback(t(on ? 'popup.autostart.on_ok' : 'popup.autostart.off_ok'), 'success', 2200);
+        } else {
+          toggleAutostart.checked = !w;
+          syncAutostartUI();
+          const errMsg = (res && res.data && (res.data.reason || res.data.error)) || (res && res.error) || t('popup.modes.offline_error');
+          showFeedback(t('popup.autostart.failed', { error: errMsg }), 'error');
+        }
+      });
     });
   }
 
@@ -4058,10 +4120,10 @@ document.addEventListener('DOMContentLoaded', () => {
   function formatDiscordReportTemplate(bundle) {
     const zipName = (bundle && (bundle.zip_name || (bundle.folder_name ? `${bundle.folder_name}.zip` : ''))) || 'diag_bundle.zip';
     const summary = (bundle && bundle.summary && typeof bundle.summary === 'object') ? bundle.summary : {};
-    const appVer = summary.app_version || '5.15.2';
-    let extVer = '5.15.2';
+    const appVer = summary.app_version || '5.16.1';
+    let extVer = '5.16.1';
     try {
-      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.15.2';
+      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.16.1';
     } catch (e) {}
     const catLabel = getSelectedDiagCategoryLabel() || t('popup.diag.cat_other');
     const noteText = (bundle && bundle.user_note) || (diagNoteInput ? diagNoteInput.value.trim() : '') || '-';
@@ -4189,7 +4251,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const curVer = String(
       st.current_version ||
       (currentLastStatus && currentLastStatus.version) ||
-      '5.15.2'
+      '5.16.1'
     ).replace(/^v/i, '');
     const latestVer = String(st.latest_version || summary.latest_version || '').replace(/^v/i, '');
     const phase = String(st.phase || summary.phase || 'idle');
@@ -4590,9 +4652,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       } else {
         diagStatus.classList.add('is-error');
-        diagStatus.textContent = (res && res.status === 0)
-          ? t('popup.diag.offline_error')
-          : t('popup.diag.error_status');
+        if (res && (res.status === 0 || res.status === 403)) {
+          diagStatus.textContent = res.status === 403
+            ? `${t('popup.diag.offline_error')} (HTTP 403)`
+            : t('popup.diag.offline_error');
+        } else {
+          diagStatus.textContent = t('popup.diag.error_status');
+        }
       }
     });
   }

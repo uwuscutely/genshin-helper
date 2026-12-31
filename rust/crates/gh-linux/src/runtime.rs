@@ -33,6 +33,20 @@ pub fn is_audio_muted_env() -> bool {
     )
 }
 
+/// Lowers thread scheduling priority on Linux (`PRIO_PROCESS` with `who = 0` adjusts the
+/// calling thread's nice value under Linux NPTL).
+pub fn set_current_thread_priority(prio: gh_core::WorkerPriority) {
+    let nice = match prio {
+        gh_core::WorkerPriority::Normal => return,
+        gh_core::WorkerPriority::BelowNormal => 5,
+        gh_core::WorkerPriority::Lowest => 10,
+    };
+    // SAFETY: `setpriority(PRIO_PROCESS, 0, nice)` targets only the calling thread on Linux.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+    }
+}
+
 /// Windows needs a high-resolution timer period; Linux timers are already fine-grained.
 #[derive(Debug, Default)]
 pub struct HighResTimer {
